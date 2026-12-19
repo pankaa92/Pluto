@@ -1,0 +1,16 @@
+name = "pluto-personal-ai"
+main = "worker/index.ts"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
+
+# Configure secrets via Cloudflare CLI or Dashboard (never commit API keys here):
+#   npx wrangler secret put GEMINI_API_KEY
+# Optional fallback providers:
+#   npx wrangler secret put GROQ_API_KEY
+#   npx wrangler secret put OPENROUTER_API_KEY

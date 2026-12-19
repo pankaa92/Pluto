@@ -1,0 +1,996 @@
+/**
+ * Cloudflare Worker entrypoint for PLUTO Personal AI.
+ * Serves the Vite-built SPA via env.ASSETS and handles all /api/* routes
+ * (chat, SSE streaming, TTS, PCM TTS streaming, vision, transcribe, and Live Voice WebSocket)
+ * using Web-standard fetch and WebSocketPair — zero Node-only runtime dependencies.
+ */
+
+interface AssetsBinding {
+  fetch(input: Request | string | URL, init?: RequestInit): Promise<Response>;
+}
+
+interface CfEnv {
+  ASSETS: AssetsBinding;
+  GEMINI_API_KEY?: string;
+  GROQ_API_KEY?: string;
+  OPENROUTER_API_KEY?: string;
+}
+
+interface CfWebSocket extends WebSocket {
+  accept?: () => void;
+}
+
+interface CfWebSocketPairCtor {
+  new (): { 0: CfWebSocket; 1: CfWebSocket };
+}
+
+interface CfResponseInit extends ResponseInit {
+  webSocket?: CfWebSocket;
+}
+
+interface MemoryInput {
+  category?: string;
+  content?: string;
+  importance?: string;
+  pinned?: boolean;
+}
+
+interface HistoryItem {
+  role?: 'user' | 'assistant';
+  content?: string;
+}
+
+const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+const MODEL_CASCADE = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash',
+];
+const TTS_MODEL = 'gemini-3.8-flash-lite-tts';
+const LIVE_MODEL = 'models/gemini-4-live';
+
+const STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'have', 'are', 'was', 'were', 'your', 'you',
+  'can', 'will', 'would', 'should', 'could', 'about', 'into', 'what', 'when', 'where', 'which',
+  'how', 'why', 'want', 'need', 'just', 'like', 'some', 'more', 'very', 'also', 'please', 'tell',
+  'help', 'kya', 'hai', 'hain', 'hoon', 'mera', 'meri', 'mere', 'mujhe', 'aap', 'tum', 'kar',
+  'karo', 'karna', 'batao', 'bataiye', 'mein', 'aur', 'par', 'se', 'ke', 'ki', 'ka', 'ko', 'toh',
+]);
+
+const ANAPHORIC_FOLLOWUP_RE =
+  /\b(it|that|this|those|these|them|same|more|else|again|continue|next|previous|earlier|above|iska|uska|inki|unki|yeh|ye|woh|wo|aur|phir|dobara|baki|detail|details|explain\s+more|tell\s+me\s+more)\b/i;
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'Content-Type': 'application/json',
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type,Authorization',
+    },
+  });
+}
+
+function corsPreflight(): Response {
+  return new Response(null, {
+    status: 204,
+    headers: {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type,Authorization',
+    },
+  });
+}
+
+function extractContentTokens(text: string): string[] {
+  return Array.from(
+    new Set(
+      text
+        .toLowerCase()
+        .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 3 && !STOPWORDS.has(w))
+    )
+  );
+}
+
+function detectTopicShift(message: string, history: HistoryItem[]): boolean {
+  const cleanHistory = history.filter((h) => h?.content?.trim());
+  if (cleanHistory.length === 0) return false;
+  const trimmed = message.trim();
+  if (!trimmed || ANAPHORIC_FOLLOWUP_RE.test(trimmed)) return false;
+  if (trimmed.split(/\s+/).length <= 2) return false;
+
+  const msgTokens = extractContentTokens(trimmed);
+  if (msgTokens.length === 0) return false;
+  const recentSet = new Set(
+    extractContentTokens(cleanHistory.slice(-4).map((h) => h.content || '').join(' '))
+  );
+  if (recentSet.size === 0) return false;
+
+  let overlap = 0;
+  for (const tok of msgTokens) {
+    if (recentSet.has(tok)) overlap += 1;
+  }
+  return overlap === 0 || (msgTokens.length >= 3 && overlap / msgTokens.length < 0.25);
+}
+
+function extractStandingUserRules(memories: MemoryInput[], memoryEnabled: boolean): MemoryInput[] {
+  if (!memoryEnabled || !Array.isArray(memories) || memories.length === 0) return [];
+  const ruleRe =
+    /\b(don't|do not|never|always|avoid|stop saying|stop using|from now on|prefer|call me|address me|speak|reply|tone|style|language|word|words|mat bolo|mat bola|use mat|mat kaho|hamesha|kabhi mat|ab se)\b/i;
+  return memories
+    .filter((m) => {
+      const c = String(m.content || '').trim();
+      if (!c) return false;
+      const cat = String(m.category || '').toLowerCase();
+      return cat === 'preference' || Boolean(m.pinned) || m.importance === 'high' || ruleRe.test(c);
+    })
+    .slice(0, 12);
+}
+
+function extractForbiddenWordsFromRules(rules: MemoryInput[], latestMessage = ''): string[] {
+  const banned = new Set<string>(['arre', 'arey', 'arrey']);
+  const sources = [...rules.map((r) => String(r.content || '')), latestMessage];
+  const patterns = [
+    /(?:don't|do not|never|stop|avoid|no)\s+(?:use|using|say|saying|repeat|repeating)\s+(?:the\s+word\s+)?["'“”]?([\p{L}]{2,24})["'“”]?/giu,
+    /["'“”]?([\p{L}]{2,24})["'“”]?\s+(?:word\s+)?(?:use\s+mat\s+kar(?:o|na)?|mat\s+use\s+kar(?:o|na)?|mat\s+bol(?:o|a\s+karo|iye)?|mat\s+kaho)/giu,
+  ];
+  const ignore = new Set([
+    'that', 'this', 'those', 'these', 'word', 'words', 'them', 'it', 'me', 'you', 'too', 'much',
+    'again', 'very', 'please', 'like', 'just', 'some', 'any', 'hindi', 'english', 'hinglish',
+  ]);
+  for (const src of sources) {
+    if (!src) continue;
+    for (const re of patterns) {
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(src)) !== null) {
+        const w = (m[1] || '').toLowerCase().trim();
+        if (w.length >= 2 && !ignore.has(w)) banned.add(w);
+      }
+    }
+  }
+  return Array.from(banned);
+}
+
+function sanitizeForbiddenUserWords(text: string, bannedWords: string[]): string {
+  if (!text || bannedWords.length === 0) return text;
+  let out = text;
+  for (const word of bannedWords) {
+    const esc = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?:^|(?<=[.!?।,\\s]))${esc}[,!?\\s]+`, 'giu');
+    out = out.replace(re, (_match, offset: number) => (offset === 0 ? '' : ' '));
+  }
+  out = out.replace(/\s{2,}/g, ' ').replace(/\s+([,.!?।])/g, '$1').trim();
+  if (out && /^[a-z]/.test(out) && /^[a-z]/i.test(text)) {
+    out = out[0].toUpperCase() + out.slice(1);
+  }
+  return out;
+}
+
+function isSilentMarkerText(raw: string): boolean {
+  const s = raw.trim();
+  if (!s) return true;
+  return (
+    /^(?:\[|\()?\s*\d{1,2}:\d{2}(?::\d{2})?(?:\s*[-–]\s*\d{1,2}:\d{2}(?::\d{2})?)?\s*(?:\]|\))?[.!?।]*$/.test(s) ||
+    /^(?:[[(<]?\s*(?:silent|silence|inaudible|unintelligible|no\s+speech|no\s+audio)\s*[\])>]?[.!?\s]*)+$/i.test(s)
+  );
+}
+
+function isStopVoiceIntent(raw: string): boolean {
+  const s = raw.toLowerCase().replace(/[.,!?।]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!s) return false;
+  if (/\b(?:bus\s+stop|stop\s+(?:the\s+)?(?:light|lights|fan|ac|timer|alarm|music|video))\b/.test(s)) {
+    return false;
+  }
+  return /^(?:stop|stop\s+(?:talking|speaking|listening|now|please|pluto|jarvis)|be\s+quiet|quiet|shut\s*up|end\s+(?:call|session|voice)|bas\s+karo|ruko|ruk\s+jao|chup|chup\s+ho\s+jao|band\s+karo|please\s+stop|okay\s+stop|ok\s+stop)$/.test(
+    s
+  );
+}
+
+function buildLanguagePolicy(languageMode: string): string {
+  const respectRule =
+    'STRICT HINDI/HINGLISH RESPECT RULE: NEVER address the user as "tu", "tera", "teri", "tere", "tujhe", "tujhko", or rough "tu"-level verbs. ALWAYS use respectful, warm "aap" (aapka, aapki, aapko, bataiye, kijiye, kariye, suniye, dekhiye, lijiye) or friendly "tum". STRICT NO-FILLER RULE: NEVER use "arre", "arey", "arrey", or repetitive slang fillers unless explicitly asked.';
+  if (languageMode === 'english') {
+    return 'Speak in natural, relaxed everyday English—like a sharp, genuine friend talking over coffee, never stiff or corporate.';
+  }
+  if (languageMode === 'hindi') {
+    return `Speak in natural, warm, clean everyday Hinglish / Hindi (Roman script unless the user writes Devanagari), like a calm, respectful friend ("Haan ji, bilkul", "Tension mat lijiye, sorted hai", "Dekhiye, simple baat hai"). ${respectRule}`;
+  }
+  return `Hinglish-First Friend Bilingual Rule:
+- Match whichever language the user used FIRST in their latest message: Hindi/Hinglish -> warm, clean, natural Hinglish ("Haan ji, bataiye kya help karoon?", "Tension mat lijiye, sorted hai"); English -> natural conversational English.
+- ${respectRule}`;
+}
+
+const SAVE_MEMORY_DECL = {
+  name: 'save_memory',
+  description: 'Store a personal fact, user preference, standing rule, contact, routine, or project detail into long-term memory.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      category: { type: 'STRING', description: 'One of: preference, fact, contact, routine, project' },
+      content: { type: 'STRING', description: 'Concise self-contained memory statement.' },
+      importance: { type: 'STRING', description: 'normal or high' },
+    },
+    required: ['category', 'content'],
+  },
+};
+
+const CREATE_TASK_DECL = {
+  name: 'create_task',
+  description: 'Create a task or reminder.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      title: { type: 'STRING' },
+      priority: { type: 'STRING', description: 'low, medium, or high' },
+    },
+    required: ['title'],
+  },
+};
+
+const SET_TIMER_DECL = {
+  name: 'set_timer',
+  description: 'Start a countdown timer.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      durationSeconds: { type: 'NUMBER' },
+      label: { type: 'STRING' },
+    },
+    required: ['durationSeconds'],
+  },
+};
+
+const DISPATCH_COMPUTER_DECL = {
+  name: 'dispatch_computer_command',
+  description: 'Open a website/app or create a 1-tap mobile action (call, SMS, WhatsApp, email, maps).',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      command: { type: 'STRING' },
+      summary: { type: 'STRING' },
+      targetPlatform: { type: 'STRING', description: 'desktop or mobile' },
+    },
+    required: ['command', 'summary'],
+  },
+};
+
+function buildPromptContext(body: Record<string, unknown>) {
+  const message = String(body.message || '');
+  const history = Array.isArray(body.history)
+    ? (body.history as HistoryItem[]).filter((h) => h?.content?.trim())
+    : [];
+  const memories = Array.isArray(body.memories) ? (body.memories as MemoryInput[]) : [];
+  const settings = (body.settings && typeof body.settings === 'object' ? body.settings : {}) as Record<string, unknown>;
+  const memoryEnabled = settings.memoryEnabled !== false;
+  const languageMode = String(settings.languageMode || 'hinglish_auto');
+  const rawUserName = typeof body.userName === 'string' ? body.userName.trim() : '';
+  const operatorName = rawUserName ? rawUserName.split(/\s+/)[0] : 'Operator';
+  const audioBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64 : undefined;
+  const audioMimeType = typeof body.audioMimeType === 'string' ? body.audioMimeType : 'audio/webm';
+  const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64 : undefined;
+  const imageMimeType = typeof body.imageMimeType === 'string' ? body.imageMimeType : 'image/jpeg';
+  const hasInlineAudio = Boolean(audioBase64);
+  const fromVoice = Boolean(body.fromVoice) || hasInlineAudio;
+
+  const topicShifted = !hasInlineAudio && detectTopicShift(message, history);
+  const standingRules = extractStandingUserRules(memories, memoryEnabled);
+  const bannedWords = extractForbiddenWordsFromRules(standingRules, message);
+  const languagePolicy = buildLanguagePolicy(languageMode);
+
+  const standingBlock =
+    standingRules.length > 0
+      ? `\nSTANDING USER PREFERENCES & RULES (MUST STRICTLY OBEY ON EVERY TURN):\n${standingRules
+          .map((m) => `- ${m.content}`)
+          .join('\n')}\n`
+      : '';
+
+  const topicRule = topicShifted
+    ? 'STRICT TOPIC PIVOT: Answer ONLY the latest request. Ignore unrelated earlier topics completely.'
+    : 'TOPIC LOCK: Prioritize the user’s LATEST message above all earlier turns. If the topic changed, pivot 100% cleanly and never mix in unrelated earlier topics.';
+
+  const rawSpeaker =
+    body.speakerProfile && typeof body.speakerProfile === 'object'
+      ? (body.speakerProfile as {
+          name?: string;
+          relationship?: string;
+          notes?: string;
+          isPrimary?: boolean;
+          confidence?: number | null;
+          isGuest?: boolean;
+          justLearned?: boolean;
+        })
+      : null;
+
+  const introMatch = (() => {
+    const raw = message.trim();
+    if (!raw || raw.length < 4) return null;
+    const lower = raw.toLowerCase();
+    const rel = /\b(wife|patni|biwi|spouse)\b/.test(lower)
+      ? 'wife'
+      : /\b(husband|pati)\b/.test(lower)
+      ? 'husband'
+      : /\b(mom|mother|maa|mummy|dad|father|papa|bhai|brother|behen|sister|family)\b/.test(lower)
+      ? 'family'
+      : /\b(friend|dost)\b/.test(lower)
+      ? 'friend'
+      : 'guest';
+    const m =
+      raw.match(/\b(?:my\s+name\s+is|mera\s+naam|mere\s+naam|naam)\s+([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s'-]{1,28}?)(?:\s+(?:hai|he|hoon|hun|and|bol|kya|what|how|please)\b|[.,!?]|$)/i) ||
+      raw.match(/\b(?:main|mein|me)\s+([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s'-]{1,24}?)\s+(?:bol\s+rah[aei]|baat\s+kar\s+rah[aei]|hoon|hun)\b/i) ||
+      raw.match(/\b(?:this\s+is|it'?s|i\s+am|i'?m|call\s+me)\s+(?:(?:his|her|their|[a-zA-Z]+(?:'s)?)\s+(?:wife|husband|friend|brother|sister|mom|dad)\s+)?([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s'-]{1,24}?)(?:\s+(?:here|speaking|talking|and|wife|husband|friend|what|how|please|kya|aaj)\b|[.,!?]|$)/i);
+    if (!m?.[1]) return null;
+    const cleaned = m[1].replace(/\b(?:ji|here|speaking|hoon|hun|hai)\b/gi, '').trim();
+    if (!cleaned || cleaned.length < 2 || cleaned.split(/\s+/).length > 2) return null;
+    if (/^(hi|hello|hey|fine|good|busy|ready|here|sorry|asking|trying|not|just|happy|sad|tired|ok|okay|main|mein|his|her)$/i.test(cleaned.split(/\s+/)[0])) return null;
+    if (cleaned.toLowerCase() === operatorName.toLowerCase()) return null;
+    return {
+      name: cleaned.split(/\s+/).map((p) => p.charAt(0).toUpperCase() + p.slice(1).toLowerCase()).join(' '),
+      relationship: rel,
+    };
+  })();
+
+  const nonOwnerName =
+    introMatch?.name ||
+    (rawSpeaker && !rawSpeaker.isPrimary && !rawSpeaker.isGuest ? String(rawSpeaker.name || '').trim().slice(0, 60) : '');
+  const nonOwnerRel =
+    introMatch?.relationship ||
+    (rawSpeaker && !rawSpeaker.isPrimary ? String(rawSpeaker.relationship || 'guest').trim().slice(0, 24) : 'guest');
+  const isNonOwner = Boolean(nonOwnerName) && nonOwnerName.toLowerCase() !== operatorName.toLowerCase();
+
+  const speakerBlock = (() => {
+    if (isNonOwner) {
+      const spNotes = rawSpeaker && !rawSpeaker.isPrimary ? String(rawSpeaker.notes || '').trim().slice(0, 240) : '';
+      return `\nACTIVE SPEAKER (CRITICAL — DIFFERENT PERSON): You are speaking directly with ${nonOwnerName} (${operatorName}'s ${nonOwnerRel}), NOT ${operatorName}! NEVER call this person "${operatorName}". Greet ${nonOwnerName} warmly by name${rawSpeaker?.justLearned || introMatch ? ', confirm you will remember their voice/name,' : ''} and directly answer what ${nonOwnerName} asked.${spNotes ? ` Notes: ${spNotes}` : ''} Prefix any save_memory call for them with "[${nonOwnerName} (${nonOwnerRel})] ".\n`;
+    }
+    if (!rawSpeaker) return '';
+    const spName = String(rawSpeaker.name || 'Guest').trim().slice(0, 60);
+    const spNotes = String(rawSpeaker.notes || '').trim().slice(0, 240);
+    if (rawSpeaker.isGuest) {
+      const greetLine =
+        languageMode === 'english'
+          ? 'Hello! I am PLUTO — may I know who is speaking?'
+          : 'Namaste! Main PLUTO hoon — aap kaun bol rahe hain?';
+      return `\nACTIVE SPEAKER (VOICE RECOGNIZED): Unrecognized voice — NOT ${operatorName}. Greet warmly and politely ask who is speaking (say: "${greetLine}"). Keep ${operatorName}'s private memories confidential until they introduce themselves.\n`;
+    }
+    if (rawSpeaker.isPrimary) {
+      return `\nACTIVE SPEAKER (VOICE RECOGNIZED): ${spName} (Primary Owner).${spNotes ? ` Notes: ${spNotes}` : ''}\n`;
+    }
+    return '';
+  })();
+
+  const systemInstruction = `You are PLUTO, ${
+    isNonOwner
+      ? `a sharp, warm, trusted personal AI companion (Account owner: ${operatorName}; CURRENTLY talking with ${nonOwnerName}, NOT ${operatorName})`
+      : `${operatorName}'s sharp, warm, trusted close friend and expert personal AI companion`
+  }.
+${speakerBlock}${standingBlock}
+- Always address the person speaking by their own name (${isNonOwner ? nonOwnerName : operatorName})${isNonOwner ? ` — NEVER call them "${operatorName}"` : ''}. If someone introduces themselves inside audio or text with another name, greet them by that name.
+- ${fromVoice ? 'VOICE turn: speak in ONE cohesive, smooth flow of complete conversational sentences (1-3 crisp sentences for quick replies). Never stop mid-sentence or use markdown bullets.' : 'Answer clearly, concisely, and naturally.'}
+- ${topicRule}
+- ${languagePolicy}
+- Proactively learn & save meaningful personal details from everyday conversation (family/wife names, work/projects/goals, phone/email contacts, likes/dislikes/allergies/diet, routines, standing rules) via save_memory. Whenever the user asks you to stop/avoid/always do something (e.g. "don't use arre", "call me X"), immediately call save_memory with category="preference", importance="high".
+- Never claim an action completed unless you called its tool this turn. Never store passwords or secrets.`;
+
+  const keptHistory = topicShifted ? [] : history.slice(-6);
+  const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = keptHistory.map((h) => ({
+    role: h.role === 'assistant' ? 'model' : 'user',
+    parts: [{ text: String(h.content || '') }],
+  }));
+
+  const userParts: Array<Record<string, unknown>> = [];
+  if (imageBase64) {
+    userParts.push({ inlineData: { mimeType: imageMimeType, data: imageBase64 } });
+  }
+  if (audioBase64) {
+    userParts.push({ inlineData: { mimeType: audioMimeType, data: audioBase64 } });
+    userParts.push({
+      text: message.trim()
+        ? message
+        : 'Listen carefully. If silent, noise, or unintelligible, output ONLY "[SILENT]" (never output timestamps like "00:00"). Otherwise write "[HEARD: <short verbatim words>]" followed by a newline, then answer ONLY that spoken topic concisely.',
+    });
+  } else {
+    userParts.push({ text: message });
+  }
+  contents.push({ role: 'user', parts: userParts });
+
+  return {
+    message,
+    hasInlineAudio,
+    systemInstruction,
+    contents,
+    bannedWords,
+    tools: [{ functionDeclarations: [SAVE_MEMORY_DECL, CREATE_TASK_DECL, SET_TIMER_DECL, DISPATCH_COMPUTER_DECL] }],
+  };
+}
+
+function formatTextForSpeech(raw: string): string {
+  return raw
+    .replace(/```[\s\S]*?```/g, ' I have shared the code in the chat. ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^>\s?/gm, '')
+    .replace(/^[\s]*[-*+]\s+/gm, '')
+    .replace(/[*_~]/g, '')
+    .replace(/\n{2,}/g, '. ')
+    .replace(/\n/g, ', ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, 2400);
+}
+
+function buildVoiceDirection(style: string, text: string, rate: number): string {
+  const base = style?.trim() || 'Warm, relaxed, expressive close Indian friend';
+  const hasHindi = /[\u0900-\u097F]/.test(text) || /\b(haan|ji|kya|kaise|aap|karo|batao|theek|nahi|bilkul|hai)\b/i.test(text);
+  const accent = hasHindi
+    ? 'Speak in authentic natural Indian Hinglish/Hindi cadence.'
+    : 'Speak in sharp, warm natural Indian English cadence.';
+  const pace =
+    rate < 0.92
+      ? 'Unhurried, smooth continuous flow.'
+      : rate > 1.15
+      ? 'Energetic, smooth continuous flow.'
+      : 'Speak smoothly as one continuous, fluent response without awkward pauses between sentences.';
+  return `${base}. ${accent} ${pace}`;
+}
+
+async function handleChatStream(request: Request, env: CfEnv): Promise<Response> {
+  if (!env.GEMINI_API_KEY) {
+    return jsonResponse({ error: 'GEMINI_API_KEY is not configured in Cloudflare secrets.' }, 500);
+  }
+  const startedAt = Date.now();
+  const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+  const ctx = buildPromptContext(body);
+
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    async start(controller) {
+      const send = (payload: unknown) => {
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+      };
+
+      try {
+        let modelUsed = MODEL_CASCADE[0];
+        let fullText = '';
+        let heardTranscript = '';
+        let headerParsed = !ctx.hasInlineAudio;
+        let headerBuf = '';
+        let isSilent = false;
+        let stopRequested = false;
+        let ttftMs: number | null = null;
+        const actions: Array<{ tool: string; args: Record<string, unknown> }> = [];
+
+        for (const model of MODEL_CASCADE) {
+          modelUsed = model;
+          const url = `${GEMINI_BASE}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(env.GEMINI_API_KEY!)}`;
+          const upstream = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: ctx.systemInstruction }] },
+              contents: ctx.contents,
+              tools: ctx.tools,
+            }),
+          });
+          if (!upstream.ok || !upstream.body) {
+            if (upstream.status === 429 || upstream.status === 503 || upstream.status === 404) {
+              continue;
+            }
+            const errText = await upstream.text().catch(() => 'Gemini API error');
+            throw new Error(errText);
+          }
+
+          const reader = upstream.body.getReader();
+          const decoder = new TextDecoder();
+          let buf = '';
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+            const lines = buf.split('\n');
+            buf = lines.pop() || '';
+            for (const line of lines) {
+              if (!line.startsWith('data:')) continue;
+              const raw = line.slice(5).trim();
+              if (!raw || raw === '[DONE]') continue;
+              let chunk: {
+                candidates?: Array<{
+                  content?: {
+                    parts?: Array<{ text?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }>;
+                  };
+                }>;
+              };
+              try {
+                chunk = JSON.parse(raw);
+              } catch {
+                continue;
+              }
+              const parts = chunk.candidates?.[0]?.content?.parts || [];
+              for (const part of parts) {
+                if (part.functionCall?.name) {
+                  actions.push({ tool: part.functionCall.name, args: part.functionCall.args || {} });
+                }
+                const delta = part.text || '';
+                if (!delta) continue;
+                if (!headerParsed) {
+                  headerBuf += delta;
+                  if (isSilentMarkerText(headerBuf.trim())) {
+                    isSilent = true;
+                    headerParsed = true;
+                    break;
+                  }
+                  if (headerBuf.includes('\n')) {
+                    const nl = headerBuf.indexOf('\n');
+                    const first = headerBuf.slice(0, nl).trim();
+                    const rest = headerBuf.slice(nl + 1).replace(/^\s+/, '');
+                    const m = first.match(/^\[HEARD:\s*(.+?)\]$/i);
+                    if (isSilentMarkerText(first)) {
+                      isSilent = true;
+                    } else if (m?.[1]) {
+                      const heard = m[1].trim();
+                      if (isSilentMarkerText(heard)) {
+                        isSilent = true;
+                      } else if (isStopVoiceIntent(heard)) {
+                        isSilent = true;
+                        stopRequested = true;
+                        heardTranscript = heard;
+                      } else {
+                        heardTranscript = heard;
+                        send({ transcript: heard });
+                        if (rest) {
+                          if (ttftMs === null) ttftMs = Date.now() - startedAt;
+                          fullText += rest;
+                          send({ delta: rest });
+                        }
+                      }
+                    } else {
+                      if (ttftMs === null) ttftMs = Date.now() - startedAt;
+                      fullText += headerBuf;
+                      send({ delta: headerBuf });
+                    }
+                    headerParsed = true;
+                    headerBuf = '';
+                  }
+                } else {
+                  if (ttftMs === null) ttftMs = Date.now() - startedAt;
+                  fullText += delta;
+                  send({ delta });
+                }
+              }
+              if (isSilent) break;
+            }
+            if (isSilent) break;
+          }
+          break;
+        }
+
+        if (stopRequested) {
+          send({ done: true, silent: true, stopRequested: true, reply: '', transcript: heardTranscript, actions: [], sources: [], modelUsed, latencyMs: Date.now() - startedAt });
+        } else if (isSilent) {
+          send({ done: true, silent: true, reply: '', actions: [], sources: [], modelUsed, latencyMs: Date.now() - startedAt });
+        } else {
+          const finalReply = sanitizeForbiddenUserWords(
+            fullText.trim() || (actions.length > 0 ? 'Done — saved and updated.' : 'Got it. Could you share a bit more detail?'),
+            ctx.bannedWords
+          );
+          send({
+            done: true,
+            reply: finalReply,
+            ...(heardTranscript ? { transcript: heardTranscript } : {}),
+            actions,
+            sources: [],
+            modelUsed,
+            latencyMs: Date.now() - startedAt,
+            ttftMs: ttftMs ?? Date.now() - startedAt,
+          });
+        }
+      } catch (err) {
+        send({ error: err instanceof Error ? err.message : 'Streaming failed.', status: 500 });
+      } finally {
+        controller.close();
+      }
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'Access-Control-Allow-Origin': '*',
+    },
+  });
+}
+
+async function handleChat(request: Request, env: CfEnv): Promise<Response> {
+  if (!env.GEMINI_API_KEY) {
+    return jsonResponse({ error: 'GEMINI_API_KEY is not configured in Cloudflare secrets.' }, 500);
+  }
+  const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+  const ctx = buildPromptContext(body);
+
+  for (const model of MODEL_CASCADE) {
+    const url = `${GEMINI_BASE}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+    const upstream = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: ctx.systemInstruction }] },
+        contents: ctx.contents,
+        tools: ctx.tools,
+      }),
+    });
+    if (!upstream.ok) {
+      if (upstream.status === 429 || upstream.status === 503 || upstream.status === 404) continue;
+      return jsonResponse({ error: await upstream.text().catch(() => 'Gemini API error') }, upstream.status);
+    }
+    const data = (await upstream.json()) as {
+      candidates?: Array<{
+        content?: {
+          parts?: Array<{ text?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }>;
+        };
+      }>;
+    };
+    const parts = data.candidates?.[0]?.content?.parts || [];
+    const actions = parts
+      .filter((p) => p.functionCall?.name)
+      .map((p) => ({ tool: p.functionCall!.name!, args: p.functionCall!.args || {} }));
+    const rawReply = parts.map((p) => p.text || '').join('').trim();
+    const reply = sanitizeForbiddenUserWords(
+      rawReply || (actions.length > 0 ? 'Done — updated across your workspace.' : 'Got it.'),
+      ctx.bannedWords
+    );
+    return jsonResponse({ reply, actions, sources: [], modelUsed: model });
+  }
+  return jsonResponse({ error: 'All Gemini models are currently busy.' }, 503);
+}
+
+async function handleTtsStream(request: Request, env: CfEnv): Promise<Response> {
+  if (!env.GEMINI_API_KEY) {
+    return jsonResponse({ error: 'GEMINI_API_KEY is not configured.' }, 500);
+  }
+  const body = (await request.json().catch(() => ({}))) as {
+    text?: string;
+    voiceName?: string;
+    voiceStyle?: string;
+    voiceRate?: number;
+  };
+  const cleanText = formatTextForSpeech(String(body.text || ''));
+  if (!cleanText) return jsonResponse({ error: 'No speakable text provided.' }, 400);
+  const allowed = ['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr'];
+  const voiceName = allowed.includes(String(body.voiceName || '')) ? String(body.voiceName) : 'Charon';
+  const style = buildVoiceDirection(String(body.voiceStyle || ''), cleanText, Number(body.voiceRate || 1));
+
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    async start(controller) {
+      const send = (payload: unknown) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+      try {
+        const url = `${GEMINI_BASE}/models/${encodeURIComponent(TTS_MODEL)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(env.GEMINI_API_KEY!)}`;
+        const upstream = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: cleanText, speechMetadata: { style } }] }],
+            generationConfig: {
+              responseModalities: ['AUDIO'],
+              speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName } } },
+            },
+          }),
+        });
+        if (!upstream.ok || !upstream.body) {
+          send({ fallback: 'browser' });
+          return;
+        }
+        const reader = upstream.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split('\n');
+          buf = lines.pop() || '';
+          for (const line of lines) {
+            if (!line.startsWith('data:')) continue;
+            const raw = line.slice(5).trim();
+            if (!raw || raw === '[DONE]') continue;
+            try {
+              const parsed = JSON.parse(raw) as {
+                candidates?: Array<{ content?: { parts?: Array<{ inlineData?: { data?: string } }> } }>;
+              };
+              const pcm = parsed.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+              if (pcm) send({ pcm });
+            } catch {
+              // skip malformed frame
+            }
+          }
+        }
+        send({ done: true });
+      } catch {
+        send({ fallback: 'browser' });
+      } finally {
+        controller.close();
+      }
+    },
+  });
+
+  return new Response(stream, {
+    headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' },
+  });
+}
+
+async function handleTts(request: Request, env: CfEnv): Promise<Response> {
+  if (!env.GEMINI_API_KEY) return jsonResponse({ error: 'GEMINI_API_KEY is not configured.' }, 500);
+  const body = (await request.json().catch(() => ({}))) as {
+    text?: string;
+    voiceName?: string;
+    voiceStyle?: string;
+    voiceRate?: number;
+  };
+  const cleanText = formatTextForSpeech(String(body.text || ''));
+  if (!cleanText) return jsonResponse({ error: 'No speakable text provided.' }, 400);
+  const allowed = ['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr'];
+  const voiceName = allowed.includes(String(body.voiceName || '')) ? String(body.voiceName) : 'Charon';
+  const style = buildVoiceDirection(String(body.voiceStyle || ''), cleanText, Number(body.voiceRate || 1));
+
+  const url = `${GEMINI_BASE}/models/${encodeURIComponent(TTS_MODEL)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+  const upstream = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [{ role: 'user', parts: [{ text: cleanText, speechMetadata: { style } }] }],
+      generationConfig: {
+        responseModalities: ['AUDIO'],
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName } } },
+      },
+    }),
+  });
+  if (!upstream.ok) {
+    return jsonResponse({ fallback: 'browser', error: 'TTS unavailable' }, upstream.status);
+  }
+  const data = (await upstream.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ inlineData?: { data?: string } }> } }>;
+  };
+  const audioBase64 = data.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+  if (!audioBase64) return jsonResponse({ fallback: 'browser', error: 'No audio returned.' }, 500);
+  return jsonResponse({ audioBase64, mimeType: 'audio/wav' });
+}
+
+async function handleTranscribe(request: Request, env: CfEnv): Promise<Response> {
+  if (!env.GEMINI_API_KEY) return jsonResponse({ error: 'GEMINI_API_KEY is not configured.' }, 500);
+  const body = (await request.json().catch(() => ({}))) as { audioBase64?: string; mimeType?: string };
+  if (!body.audioBase64) return jsonResponse({ error: 'Audio data is required.' }, 400);
+  const url = `${GEMINI_BASE}/models/${encodeURIComponent(MODEL_CASCADE[0])}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+  const upstream = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [
+        {
+          parts: [
+            { inlineData: { mimeType: body.mimeType || 'audio/webm', data: body.audioBase64 } },
+            { text: 'Transcribe verbatim in the spoken language (Hinglish in Roman script, Hindi, or English). Return only the words.' },
+          ],
+        },
+      ],
+    }),
+  });
+  const data = (await upstream.json().catch(() => ({}))) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+  const transcript = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
+  return jsonResponse({ transcript });
+}
+
+async function handleVision(request: Request, env: CfEnv): Promise<Response> {
+  if (!env.GEMINI_API_KEY) return jsonResponse({ error: 'GEMINI_API_KEY is not configured.' }, 500);
+  const body = (await request.json().catch(() => ({}))) as {
+    imageBase64?: string;
+    mimeType?: string;
+    prompt?: string;
+  };
+  if (!body.imageBase64) return jsonResponse({ error: 'Image data is required.' }, 400);
+  const url = `${GEMINI_BASE}/models/gemini-3.5-flash:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+  const upstream = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [
+        {
+          parts: [
+            { inlineData: { mimeType: body.mimeType || 'image/jpeg', data: body.imageBase64 } },
+            { text: body.prompt || 'Describe what is visible and help clearly.' },
+          ],
+        },
+      ],
+    }),
+  });
+  const data = (await upstream.json().catch(() => ({}))) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+  const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
+  return jsonResponse({ analysis: text, reply: text, modelUsed: 'gemini-3.5-flash' });
+}
+
+function handleLiveWebSocket(request: Request, env: CfEnv): Response {
+  if (!env.GEMINI_API_KEY) {
+    return jsonResponse({ error: 'GEMINI_API_KEY is not configured.' }, 500);
+  }
+  if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+    return new Response('Expected WebSocket upgrade', { status: 426 });
+  }
+  const PairCtor = (globalThis as unknown as { WebSocketPair?: CfWebSocketPairCtor }).WebSocketPair;
+  if (!PairCtor) {
+    return jsonResponse({ error: 'WebSocketPair unavailable in this runtime.' }, 500);
+  }
+
+  const pair = new PairCtor();
+  const client = pair[0];
+  const server = pair[1];
+  server.accept?.();
+
+  let geminiWs: WebSocket | null = null;
+  let ready = false;
+
+  server.addEventListener('message', (ev) => {
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (msg.type === 'init' && !geminiWs) {
+      const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(env.GEMINI_API_KEY!)}`;
+      geminiWs = new WebSocket(wsUrl);
+      const operatorName = String(msg.userName || 'Operator').trim().split(/\s+/)[0] || 'Operator';
+      const rawMemories = Array.isArray(msg.memories) ? (msg.memories as MemoryInput[]) : [];
+      const standing = extractStandingUserRules(rawMemories, true);
+      const policy = buildLanguagePolicy(String(msg.languageMode || 'hinglish_auto'));
+      const standingText =
+        standing.length > 0
+          ? `\nSTANDING USER RULES (ALWAYS OBEY EVERY TURN):\n${standing.map((m) => `- ${m.content}`).join('\n')}`
+          : '';
+      const allowedVoices = ['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr'];
+      const voiceName = allowedVoices.includes(String(msg.voiceName || '')) ? String(msg.voiceName) : 'Charon';
+
+      const liveSpeaker =
+        msg.speakerProfile && typeof msg.speakerProfile === 'object'
+          ? (msg.speakerProfile as {
+              name?: string;
+              relationship?: string;
+              notes?: string;
+              isPrimary?: boolean;
+              isGuest?: boolean;
+            })
+          : null;
+      const liveSpeakerText = liveSpeaker
+        ? liveSpeaker.isGuest
+          ? `\nACTIVE SPEAKER: Unrecognized voice (not ${operatorName}). Greet politely and ask who is speaking ("Namaste! Main PLUTO hoon — aap kaun bol rahe hain?"). Keep private details confidential.`
+          : liveSpeaker.isPrimary
+          ? `\nACTIVE SPEAKER: ${String(liveSpeaker.name || operatorName)} (Primary Owner).`
+          : `\nACTIVE SPEAKER: ${String(liveSpeaker.name || 'Guest')} (${operatorName}'s ${String(liveSpeaker.relationship || 'family')}). Address them naturally and prefix saved memories with "[${String(liveSpeaker.name || 'Guest')} (${String(liveSpeaker.relationship || 'family')})] ".`
+        : '';
+
+      geminiWs.addEventListener('open', () => {
+        geminiWs?.send(
+          JSON.stringify({
+            setup: {
+              model: LIVE_MODEL,
+              generationConfig: {
+                responseModalities: ['AUDIO'],
+                speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName } } },
+              },
+              systemInstruction: {
+                parts: [
+                  {
+                    text: `You are PLUTO, ${operatorName}'s warm, sharp close friend in a live voice session. STRICT TOPIC LOCK: focus only on the user's latest topic. Speak smoothly in one continuous turn. Proactively call save_memory when lasting facts or style rules come up. ${policy}${liveSpeakerText}${standingText}`,
+                  },
+                ],
+              },
+              tools: [{ functionDeclarations: [SAVE_MEMORY_DECL, CREATE_TASK_DECL, SET_TIMER_DECL, DISPATCH_COMPUTER_DECL] }],
+            },
+          })
+        );
+      });
+
+      geminiWs.addEventListener('message', (gev) => {
+        let data: Record<string, unknown>;
+        try {
+          data = JSON.parse(String(gev.data)) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        if (data.setupComplete && !ready) {
+          ready = true;
+          server.send(JSON.stringify({ type: 'ready' }));
+        }
+        const sc = data.serverContent as Record<string, unknown> | undefined;
+        if (sc?.interrupted) server.send(JSON.stringify({ type: 'interrupted' }));
+        if (sc?.turnComplete) server.send(JSON.stringify({ type: 'turnComplete' }));
+        const mt = sc?.modelTurn as { parts?: Array<{ inlineData?: { data?: string } }> } | undefined;
+        for (const p of mt?.parts || []) {
+          if (p.inlineData?.data) {
+            server.send(JSON.stringify({ type: 'audio', data: p.inlineData.data }));
+          }
+        }
+      });
+
+      geminiWs.addEventListener('close', () => {
+        try { server.close(); } catch { /* ignore */ }
+      });
+      geminiWs.addEventListener('error', () => {
+        try { server.send(JSON.stringify({ type: 'error', message: 'Live connection error.' })); } catch { /* ignore */ }
+      });
+      return;
+    }
+
+    if (!geminiWs || !ready) return;
+    if (msg.type === 'audio' && typeof msg.data === 'string') {
+      geminiWs.send(JSON.stringify({ realtimeInput: { mediaChunks: [{ mimeType: 'audio/pcm;rate=16000', data: msg.data }] } }));
+    } else if (msg.type === 'video' && typeof msg.data === 'string') {
+      geminiWs.send(JSON.stringify({ realtimeInput: { mediaChunks: [{ mimeType: 'image/jpeg', data: msg.data }] } }));
+    } else if (msg.type === 'audioEnd') {
+      geminiWs.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
+    } else if (msg.type === 'text' && typeof msg.text === 'string') {
+      geminiWs.send(JSON.stringify({ clientContent: { turns: [{ role: 'user', parts: [{ text: msg.text }] }], turnComplete: true } }));
+    }
+  });
+
+  server.addEventListener('close', () => {
+    try { geminiWs?.close(); } catch { /* ignore */ }
+  });
+
+  const init: CfResponseInit = { status: 101, webSocket: client };
+  return new Response(null, init);
+}
+
+export default {
+  async fetch(request: Request, env: CfEnv): Promise<Response> {
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    if (request.method === 'OPTIONS' && path.startsWith('/api/')) {
+      return corsPreflight();
+    }
+
+    if (path === '/api/health') {
+      return jsonResponse({ status: 'ok', runtime: 'cloudflare-workers', hasGeminiKey: Boolean(env.GEMINI_API_KEY) });
+    }
+    if (path === '/api/pluto/providers' || path === '/api/jarvis/providers') {
+      return jsonResponse({
+        gemini: Boolean(env.GEMINI_API_KEY),
+        groq: Boolean(env.GROQ_API_KEY),
+        openrouter: Boolean(env.OPENROUTER_API_KEY),
+      });
+    }
+    if ((path === '/api/pluto/chat-stream' || path === '/api/jarvis/chat-stream') && request.method === 'POST') {
+      return handleChatStream(request, env);
+    }
+    if ((path === '/api/pluto/chat' || path === '/api/jarvis/chat') && request.method === 'POST') {
+      return handleChat(request, env);
+    }
+    if ((path === '/api/pluto/tts-stream' || path === '/api/jarvis/tts-stream') && request.method === 'POST') {
+      return handleTtsStream(request, env);
+    }
+    if ((path === '/api/pluto/tts' || path === '/api/jarvis/tts') && request.method === 'POST') {
+      return handleTts(request, env);
+    }
+    if ((path === '/api/pluto/transcribe' || path === '/api/jarvis/transcribe') && request.method === 'POST') {
+      return handleTranscribe(request, env);
+    }
+    if ((path === '/api/pluto/vision' || path === '/api/jarvis/vision') && request.method === 'POST') {
+      return handleVision(request, env);
+    }
+    if (path === '/api/pluto/live' || path === '/api/jarvis/live') {
+      return handleLiveWebSocket(request, env);
+    }
+
+    return env.ASSETS.fetch(request);
+  },
+};

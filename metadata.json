@@ -1,0 +1,6 @@
+{
+  "name": "PLUTO Personal AI",
+  "description": "PLUTO (Personal Learning & Universal Technology Operator) — Always Ready. Always Intelligent. Personal AI companion featuring holographic voice interaction, hybrid online/local intelligence, personal memory, vision analysis, smart home control, and cross-device task automation.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

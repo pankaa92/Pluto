@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#050912"/>
+  <radialGradient id="plutoGlow" cx="50%" cy="50%" r="48%">
+    <stop offset="0%" stop-color="#75ECFF" stop-opacity="0.45"/>
+    <stop offset="48%" stop-color="#00D9FF" stop-opacity="0.16"/>
+    <stop offset="100%" stop-color="#050912" stop-opacity="0"/>
+  </radialGradient>
+  <circle cx="256" cy="256" r="220" fill="url(#plutoGlow)"/>
+  <circle cx="256" cy="256" r="188" stroke="#00D9FF" stroke-opacity="0.32" stroke-width="5" stroke-dasharray="10 18"/>
+  <circle cx="256" cy="256" r="154" stroke="#00D9FF" stroke-opacity="0.72" stroke-width="7" stroke-dasharray="90 36 22 36"/>
+  <circle cx="256" cy="256" r="118" stroke="#3B82F6" stroke-opacity="0.78" stroke-width="6"/>
+  <ellipse cx="256" cy="256" rx="172" ry="52" transform="rotate(-18 256 256)" stroke="#75ECFF" stroke-opacity="0.65" stroke-width="5"/>
+  <ellipse cx="256" cy="256" rx="160" ry="44" transform="rotate(24 256 256)" stroke="#00D9FF" stroke-opacity="0.45" stroke-width="4" stroke-dasharray="12 14"/>
+  <circle cx="256" cy="256" r="56" fill="#0A1930" stroke="#75ECFF" stroke-width="5"/>
+  <circle cx="256" cy="256" r="22" fill="#75ECFF"/>
+</svg>

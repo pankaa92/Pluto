@@ -1,0 +1,406 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared Primitives
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Entity Validators
+    function isValidSettingsMap(s) {
+      return s is map
+        && s.keys().hasAll([
+          'brainMode', 'onlineModel', 'localEndpoint', 'localModel',
+          'thinkingLevel', 'groundingEnabled', 'languageMode', 'voiceName', 'voiceStyle',
+          'autoSpeak', 'wakeWordEnabled', 'requireCommandApproval', 'memoryAutoCapture'
+        ])
+        && s.keys().hasOnly([
+          'brainMode', 'onlineModel', 'localEndpoint', 'localModel',
+          'thinkingLevel', 'groundingEnabled', 'languageMode', 'voiceName', 'voiceStyle',
+          'voiceRate', 'autoSpeak', 'wakeWordEnabled', 'requireCommandApproval',
+          'memoryEnabled', 'memoryAutoCapture', 'proactiveMode'
+        ])
+        && s.brainMode in ['hybrid', 'online', 'local']
+        && s.onlineModel is string && s.onlineModel.size() > 0 && s.onlineModel.size() <= 80
+        && s.localEndpoint is string && s.localEndpoint.size() <= 240
+        && s.localModel is string && s.localModel.size() <= 80
+        && s.thinkingLevel in ['LOW', 'MEDIUM', 'HIGH']
+        && s.groundingEnabled is bool
+        && s.languageMode in ['hinglish_auto', 'english', 'hindi']
+        && s.voiceName in ['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr']
+        && s.voiceStyle is string && s.voiceStyle.size() <= 200
+        && (!('voiceRate' in s) || ((s.voiceRate is number) && s.voiceRate >= 0.7 && s.voiceRate <= 1.6))
+        && s.autoSpeak is bool
+        && s.wakeWordEnabled is bool
+        && s.requireCommandApproval is bool
+        && (!('memoryEnabled' in s) || s.memoryEnabled is bool)
+        && s.memoryAutoCapture is bool
+        && (!('proactiveMode' in s) || s.proactiveMode is bool);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'settings', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'settings', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() > 0 && data.displayName.size() <= 120
+        && (!('email' in data) || (data.email is string && data.email.size() <= 200))
+        && isValidSettingsMap(data.settings)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidConversation(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'lastMessagePreview', 'platform', 'messageCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'lastMessagePreview', 'platform', 'messageCount', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 160
+        && data.lastMessagePreview is string && data.lastMessagePreview.size() <= 400
+        && data.platform in ['web', 'desktop', 'mobile']
+        && data.messageCount is int && data.messageCount >= 0 && data.messageCount <= 5000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMessage(data, convId) {
+      return data.keys().hasAll(['conversationId', 'ownerId', 'role', 'content', 'createdAt'])
+        && data.keys().hasOnly(['conversationId', 'ownerId', 'role', 'content', 'actions', 'sources', 'hasImage', 'createdAt'])
+        && data.conversationId == convId
+        && data.ownerId == request.auth.uid
+        && data.role in ['user', 'assistant']
+        && data.content is string && data.content.size() > 0 && data.content.size() <= 16000
+        && (!('actions' in data) || (data.actions is list && data.actions.size() <= 10))
+        && (!('sources' in data) || (data.sources is list && data.sources.size() <= 10))
+        && (!('hasImage' in data) || data.hasImage is bool)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMemoryItem(data) {
+      return data.keys().hasAll(['ownerId', 'category', 'content', 'importance', 'pinned', 'source', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'category', 'content', 'importance', 'pinned', 'source', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && data.category in ['preference', 'fact', 'contact', 'routine', 'project']
+        && data.content is string && data.content.size() > 0 && data.content.size() <= 1000
+        && data.importance in ['normal', 'high']
+        && data.pinned is bool
+        && data.source in ['manual', 'auto']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTaskItem(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'description', 'status', 'priority', 'targetPlatform', 'actionType', 'steps', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'description', 'status', 'priority', 'targetPlatform', 'actionType', 'commandPayload', 'steps', 'dueAt', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 200
+        && data.description is string && data.description.size() <= 1200
+        && data.status in ['pending', 'awaiting_approval', 'in_progress', 'completed', 'rejected']
+        && data.priority in ['low', 'medium', 'high']
+        && data.targetPlatform in ['web', 'desktop', 'mobile', 'smart_home']
+        && data.actionType in ['task', 'reminder', 'desktop_command', 'mobile_action']
+        && (!('commandPayload' in data) || (data.commandPayload is string && data.commandPayload.size() <= 500))
+        && data.steps is list && data.steps.size() <= 10
+        && (data.steps.size() == 0 || (data.steps[0] is string && data.steps[0].size() <= 240))
+        && (!('dueAt' in data) || (data.dueAt is string && data.dueAt.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeviceNode(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'platform', 'os', 'status', 'localAiReady', 'capabilities', 'lastSeenAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'platform', 'os', 'status', 'localAiReady', 'capabilities', 'lastSeenAt', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 120
+        && data.platform in ['desktop', 'mobile', 'web']
+        && data.os is string && data.os.size() > 0 && data.os.size() <= 80
+        && data.status in ['online', 'standby', 'offline']
+        && data.localAiReady is bool
+        && data.capabilities is list && data.capabilities.size() <= 10
+        && (data.capabilities.size() == 0 || (data.capabilities[0] is string && data.capabilities[0].size() <= 60))
+        && data.lastSeenAt is timestamp
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSmartDevice(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'room', 'category', 'isOn', 'level', 'mode', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'room', 'category', 'isOn', 'level', 'mode', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 120
+        && data.room is string && data.room.size() > 0 && data.room.size() <= 80
+        && data.category in ['lighting', 'climate', 'security', 'media', 'power']
+        && data.isOn is bool
+        && data.level is int && data.level >= 0 && data.level <= 100
+        && data.mode is string && data.mode.size() <= 60
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVisionLog(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'prompt', 'analysis', 'imageLabel', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'prompt', 'analysis', 'imageLabel', 'createdAt'])
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 160
+        && data.prompt is string && data.prompt.size() > 0 && data.prompt.size() <= 1000
+        && data.analysis is string && data.analysis.size() > 0 && data.analysis.size() <= 8000
+        && data.imageLabel is string && data.imageLabel.size() > 0 && data.imageLabel.size() <= 120
+        && data.createdAt is timestamp;
+    }
+
+    function isValidActivityEvent(data) {
+      return data.keys().hasAll(['ownerId', 'type', 'title', 'detail', 'level', 'read', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'type', 'title', 'detail', 'level', 'read', 'createdAt'])
+        && data.ownerId == request.auth.uid
+        && data.type in ['automation', 'memory', 'vision', 'device', 'system']
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 160
+        && data.detail is string && data.detail.size() <= 500
+        && data.level in ['info', 'success', 'warning']
+        && data.read is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAppPermission(data) {
+      return data.keys().hasAll(['ownerId', 'appName', 'category', 'accessLevel', 'executableHint', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'appName', 'category', 'accessLevel', 'executableHint', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && data.appName is string && data.appName.size() > 0 && data.appName.size() <= 120
+        && data.category is string && data.category.size() > 0 && data.category.size() <= 60
+        && data.accessLevel in ['auto', 'ask', 'blocked']
+        && data.executableHint is string && data.executableHint.size() <= 160
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVoiceProfile(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'relationship', 'notes', 'fingerprintJson', 'sampleCount', 'isPrimary', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'relationship', 'notes', 'fingerprintJson', 'sampleCount', 'isPrimary', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 80
+        && data.relationship in ['self', 'wife', 'husband', 'family', 'friend', 'guest']
+        && data.notes is string && data.notes.size() <= 400
+        && data.fingerprintJson is string && data.fingerprintJson.size() >= 2 && data.fingerprintJson.size() <= 4000
+        && data.sampleCount is int && data.sampleCount >= 1 && data.sampleCount <= 50
+        && data.isPrimary is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 1. User Profiles & Settings (PII Isolated to Owner)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId) && isVerified() && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isVerified() && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'settings', 'updatedAt']);
+      allow delete: if isValidId(userId) && isOwner(userId);
+    }
+
+    // 2. Conversations & Subcollection Messages
+    match /conversations/{conversationId} {
+      allow get: if isValidId(conversationId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(conversationId) && isVerified()
+        && isValidConversation(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(conversationId) && isVerified()
+        && existing().ownerId == request.auth.uid
+        && isValidConversation(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'lastMessagePreview', 'messageCount', 'updatedAt']);
+      allow delete: if isValidId(conversationId) && isSignedIn() && existing().ownerId == request.auth.uid;
+
+      match /messages/{messageId} {
+        allow get: if isValidId(conversationId) && isValidId(messageId) && isSignedIn()
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+        allow list: if isValidId(conversationId) && isSignedIn()
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+        allow create: if isValidId(conversationId) && isValidId(messageId) && isVerified()
+          && isValidMessage(incoming(), conversationId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/conversations/$(conversationId))
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+        allow update: if false;
+        allow delete: if isValidId(conversationId) && isValidId(messageId) && isSignedIn()
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+      }
+    }
+
+    // 3. Personal Memories
+    match /memories/{memoryId} {
+      allow get: if isValidId(memoryId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(memoryId) && isVerified()
+        && isValidMemoryItem(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(memoryId) && isVerified()
+        && existing().ownerId == request.auth.uid
+        && isValidMemoryItem(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'content', 'importance', 'pinned', 'updatedAt']);
+      allow delete: if isValidId(memoryId) && isSignedIn() && existing().ownerId == request.auth.uid;
+    }
+
+    // 4. Tasks & Automation Queue (Terminal State Locking on completed/rejected)
+    match /tasks/{taskId} {
+      allow get: if isValidId(taskId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(taskId) && isVerified()
+        && isValidTaskItem(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(taskId) && isVerified()
+        && existing().ownerId == request.auth.uid
+        && !(existing().status in ['completed', 'rejected'])
+        && isValidTaskItem(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'priority', 'status', 'steps', 'dueAt', 'updatedAt'])
+        );
+      allow delete: if isValidId(taskId) && isSignedIn() && existing().ownerId == request.auth.uid;
+    }
+
+    // 5. Device Manager
+    match /devices/{deviceId} {
+      allow get: if isValidId(deviceId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(deviceId) && isVerified()
+        && isValidDeviceNode(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(deviceId) && isVerified()
+        && existing().ownerId == request.auth.uid
+        && isValidDeviceNode(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'localAiReady', 'lastSeenAt', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['name', 'status', 'localAiReady', 'capabilities', 'lastSeenAt', 'updatedAt'])
+        );
+      allow delete: if isValidId(deviceId) && isSignedIn() && existing().ownerId == request.auth.uid;
+    }
+
+    // 6. Smart Home Devices
+    match /smartDevices/{smartDeviceId} {
+      allow get: if isValidId(smartDeviceId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(smartDeviceId) && isVerified()
+        && isValidSmartDevice(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(smartDeviceId) && isVerified()
+        && existing().ownerId == request.auth.uid
+        && isValidSmartDevice(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['isOn', 'level', 'mode', 'name', 'room', 'updatedAt']);
+      allow delete: if isValidId(smartDeviceId) && isSignedIn() && existing().ownerId == request.auth.uid;
+    }
+
+    // 7. Vision Studio Logs
+    match /visionLogs/{logId} {
+      allow get: if isValidId(logId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(logId) && isVerified()
+        && isValidVisionLog(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(logId) && isSignedIn() && existing().ownerId == request.auth.uid;
+    }
+
+    // 8. Activities & Notifications
+    match /activities/{activityId} {
+      allow get: if isValidId(activityId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(activityId) && isVerified()
+        && isValidActivityEvent(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(activityId) && isVerified()
+        && existing().ownerId == request.auth.uid
+        && isValidActivityEvent(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+      allow delete: if isValidId(activityId) && isSignedIn() && existing().ownerId == request.auth.uid;
+    }
+
+    // 9. App Permissions
+    match /appPermissions/{permId} {
+      allow get: if isValidId(permId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(permId) && isVerified()
+        && isValidAppPermission(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(permId) && isVerified()
+        && existing().ownerId == request.auth.uid
+        && isValidAppPermission(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['accessLevel', 'executableHint', 'updatedAt']);
+      allow delete: if isValidId(permId) && isSignedIn() && existing().ownerId == request.auth.uid;
+    }
+
+    // 10. Enrolled Speaker Voice Profiles (Owner-Isolated Acoustic Voiceprints)
+    match /voiceProfiles/{profileId} {
+      allow get: if isValidId(profileId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(profileId) && isVerified()
+        && isValidVoiceProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(profileId) && isVerified()
+        && existing().ownerId == request.auth.uid
+        && isValidVoiceProfile(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'relationship', 'notes', 'fingerprintJson', 'sampleCount', 'isPrimary', 'updatedAt']);
+      allow delete: if isValidId(profileId) && isSignedIn() && existing().ownerId == request.auth.uid;
+    }
+  }
+}

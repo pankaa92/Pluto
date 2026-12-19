@@ -1,0 +1,227 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated operator profile and synchronized JARVIS configuration.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "settings": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "settings", "createdAt", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Synchronized conversation thread across web, desktop, and mobile.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 160 },
+        "lastMessagePreview": { "type": "string", "maxLength": 400 },
+        "platform": { "type": "string", "enum": ["web", "desktop", "mobile"] },
+        "messageCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "lastMessagePreview", "platform", "messageCount", "createdAt", "updatedAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "Individual message turn within a JARVIS conversation.",
+      "type": "object",
+      "properties": {
+        "conversationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "content": { "type": "string", "maxLength": 16000 },
+        "actions": { "type": "array" },
+        "sources": { "type": "array" },
+        "hasImage": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["conversationId", "ownerId", "role", "content", "createdAt"]
+    },
+    "MemoryItem": {
+      "title": "MemoryItem",
+      "description": "Personal long-term memory stored for contextual recall.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "enum": ["preference", "fact", "contact", "routine", "project"] },
+        "content": { "type": "string", "maxLength": 1000 },
+        "importance": { "type": "string", "enum": ["normal", "high"] },
+        "pinned": { "type": "boolean" },
+        "source": { "type": "string", "enum": ["manual", "auto"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "category", "content", "importance", "pinned", "source", "createdAt", "updatedAt"]
+    },
+    "TaskItem": {
+      "title": "TaskItem",
+      "description": "Multi-step task, reminder, or approved computer automation command.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 1200 },
+        "status": { "type": "string", "enum": ["pending", "awaiting_approval", "in_progress", "completed", "rejected"] },
+        "priority": { "type": "string", "enum": ["low", "medium", "high"] },
+        "targetPlatform": { "type": "string", "enum": ["web", "desktop", "mobile", "smart_home"] },
+        "actionType": { "type": "string", "enum": ["task", "reminder", "desktop_command", "mobile_action"] },
+        "commandPayload": { "type": "string", "maxLength": 500 },
+        "steps": { "type": "array" },
+        "dueAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "description", "status", "priority", "targetPlatform", "actionType", "steps", "createdAt", "updatedAt"]
+    },
+    "DeviceNode": {
+      "title": "DeviceNode",
+      "description": "Registered desktop, mobile, or web device connected to JARVIS.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 120 },
+        "platform": { "type": "string", "enum": ["desktop", "mobile", "web"] },
+        "os": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["online", "standby", "offline"] },
+        "localAiReady": { "type": "boolean" },
+        "capabilities": { "type": "array" },
+        "lastSeenAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "platform", "os", "status", "localAiReady", "capabilities", "lastSeenAt", "createdAt", "updatedAt"]
+    },
+    "SmartDevice": {
+      "title": "SmartDevice",
+      "description": "Smart home appliance or environmental controller.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 120 },
+        "room": { "type": "string", "maxLength": 80 },
+        "category": { "type": "string", "enum": ["lighting", "climate", "security", "media", "power"] },
+        "isOn": { "type": "boolean" },
+        "level": { "type": "integer" },
+        "mode": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "room", "category", "isOn", "level", "mode", "createdAt", "updatedAt"]
+    },
+    "VisionLog": {
+      "title": "VisionLog",
+      "description": "Multimodal image inspection log from Vision Studio.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 160 },
+        "prompt": { "type": "string", "maxLength": 1000 },
+        "analysis": { "type": "string", "maxLength": 8000 },
+        "imageLabel": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "prompt", "analysis", "imageLabel", "createdAt"]
+    },
+    "ActivityEvent": {
+      "title": "ActivityEvent",
+      "description": "Real-time audit log and system notification entry.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["automation", "memory", "vision", "device", "system"] },
+        "title": { "type": "string", "maxLength": 160 },
+        "detail": { "type": "string", "maxLength": 500 },
+        "level": { "type": "string", "enum": ["info", "success", "warning"] },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "type", "title", "detail", "level", "read", "createdAt"]
+    },
+    "AppPermission": {
+      "title": "AppPermission",
+      "description": "Authorization rule for a desktop application or automation target.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "appName": { "type": "string", "maxLength": 120 },
+        "category": { "type": "string", "maxLength": 60 },
+        "accessLevel": { "type": "string", "enum": ["auto", "ask", "blocked"] },
+        "executableHint": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "appName", "category", "accessLevel", "executableHint", "createdAt", "updatedAt"]
+    },
+    "VoiceProfile": {
+      "title": "VoiceProfile",
+      "description": "Enrolled acoustic voiceprint profile enabling PLUTO to recognize who is speaking (owner, wife, family, or guest).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 80 },
+        "relationship": { "type": "string", "enum": ["self", "wife", "husband", "family", "friend", "guest"] },
+        "notes": { "type": "string", "maxLength": 400 },
+        "fingerprintJson": { "type": "string", "maxLength": 4000 },
+        "sampleCount": { "type": "integer" },
+        "isPrimary": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "relationship", "notes", "fingerprintJson", "sampleCount", "isPrimary", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private operator profile and JARVIS configuration settings."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Synchronized conversation threads owned by the user."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Messages inside a conversation thread."
+    },
+    "/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/MemoryItem" },
+      "description": "Long-term personal memories owned by the user."
+    },
+    "/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/TaskItem" },
+      "description": "Multi-step tasks, reminders, and remote computer commands."
+    },
+    "/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/DeviceNode" },
+      "description": "Registered desktop, mobile, and web device nodes."
+    },
+    "/smartDevices/{smartDeviceId}": {
+      "schema": { "$ref": "#/entities/SmartDevice" },
+      "description": "Smart home controllable devices owned by the user."
+    },
+    "/visionLogs/{logId}": {
+      "schema": { "$ref": "#/entities/VisionLog" },
+      "description": "Saved multimodal Vision Studio analysis reports."
+    },
+    "/activities/{activityId}": {
+      "schema": { "$ref": "#/entities/ActivityEvent" },
+      "description": "Recent activities and system notifications."
+    },
+    "/appPermissions/{permId}": {
+      "schema": { "$ref": "#/entities/AppPermission" },
+      "description": "Desktop computer control authorization rules."
+    },
+    "/voiceProfiles/{profileId}": {
+      "schema": { "$ref": "#/entities/VoiceProfile" },
+      "description": "Enrolled speaker voiceprint profiles owned by the user."
+    }
+  }
+}
