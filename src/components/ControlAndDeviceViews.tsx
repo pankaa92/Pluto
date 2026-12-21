@@ -37,11 +37,16 @@ import {
   isBasicSafeCommand,
 } from '../lib/commandPolicy';
 import {
+  clearDesktopOverlay,
   disconnectDesktopAgent,
   executeOnDesktopAgent,
+  fetchDesktopSafetyStatus,
   getDesktopAgentState,
+  killDesktopAgent,
   pairDesktopAgent,
   probeDesktopAgent,
+  resumeDesktopAgent,
+  showDesktopOverlay,
   subscribeDesktopAgent,
   type DesktopAgentState,
 } from '../lib/desktopAgentBridge';
@@ -123,6 +128,57 @@ const DesktopAgentBridgeCard: React.FC = () => {
     setFeedback(res.executed ? res.detail || 'Opened Google in laptop browser.' : res.error || 'Failed.');
   };
 
+  const handleKillSwitch = async () => {
+    setBusy(true);
+    const res = await killDesktopAgent('Manual kill switch triggered from Computer Control.');
+    setBusy(false);
+    setFeedback(res.ok ? 'Kill switch engaged — all GUI control paused.' : res.error || 'Failed.');
+  };
+
+  const handleResumeAgent = async () => {
+    setBusy(true);
+    const res = await resumeDesktopAgent();
+    setBusy(false);
+    setFeedback(res.ok ? 'Desktop agent resumed and ready.' : res.error || 'Failed.');
+  };
+
+  const handleTestOverlay = async () => {
+    setBusy(true);
+    const res = await showDesktopOverlay({
+      x: 160,
+      y: 120,
+      width: 240,
+      height: 64,
+      label: 'PLUTO Pointer — Test Highlight',
+      color: '#00D9FF',
+      durationMs: 4500,
+    });
+    setBusy(false);
+    setFeedback(
+      res.ok
+        ? `Highlight overlay shown (${res.mode === 'web_overlay_only' ? 'in-app preview' : 'native click-through overlay'}).`
+        : res.error || 'Overlay failed.'
+    );
+  };
+
+  const handleClearOverlay = async () => {
+    await clearDesktopOverlay();
+    setFeedback('Cleared highlight overlay.');
+  };
+
+  const handleRefreshSafety = async () => {
+    setBusy(true);
+    const st = await fetchDesktopSafetyStatus();
+    setBusy(false);
+    setFeedback(
+      st
+        ? st.paused
+          ? `Paused: ${st.reason || 'Kill switch active'}`
+          : `Armed & ready · Escape watcher: ${st.escapeWatcherMode || 'terminal'}`
+        : 'Unable to fetch safety status.'
+    );
+  };
+
   const handleDownloadScript = () => {
     const blob = new Blob([plutoAgentSource], {
       type: 'text/javascript;charset=utf-8',
@@ -172,10 +228,10 @@ const DesktopAgentBridgeCard: React.FC = () => {
           </div>
           <div>
             <h2 className="font-display text-base font-semibold text-[#F3F8FF]">
-              Local Laptop Desktop Agent (Option 1)
+              Local Laptop Desktop Agent (v2.0)
             </h2>
             <p className="text-xs text-[#91A5BE]">
-              Run this companion daemon on your laptop so PLUTO opens real browser tabs, searches sites, launches apps, and captures screen frames outside browser limits.
+              Approval-gated mouse/keyboard control, global <span className="font-mono-tabular text-[#F3F8FF]">Esc×2</span> kill switch, mouse-movement takeover, and click-through highlight overlays right on your laptop.
             </p>
           </div>
         </div>
@@ -300,37 +356,108 @@ const DesktopAgentBridgeCard: React.FC = () => {
           </form>
         </div>
       ) : (
-        <div className="pt-2 border-t border-[#00D9FF]/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-          <div className="space-y-1 min-w-0">
-            <p className="text-[#F3F8FF] font-medium">
-              Direct OS execution active on{' '}
-              <span className="font-mono-tabular text-[#75ECFF]">{agent.endpoint}</span>
-            </p>
-            <p className="text-[11px] text-[#91A5BE] truncate">
-              Capabilities: {agent.capabilities.join(' · ') || 'open_url · open_app · capture_screen'}
-            </p>
+        <div className="pt-2 border-t border-[#00D9FF]/10 space-y-3 text-xs">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-1 min-w-0">
+              <p className="text-[#F3F8FF] font-medium">
+                Direct OS execution active on{' '}
+                <span className="font-mono-tabular text-[#75ECFF]">{agent.endpoint}</span>
+                {agent.version ? <span className="text-[#91A5BE]"> · v{agent.version}</span> : null}
+              </p>
+              <p className="text-[11px] text-[#91A5BE] truncate">
+                Capabilities: {agent.capabilities.join(' · ') || 'open_url · open_app · capture_screen'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleTestTab()}
+                disabled={busy}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F1E36] border border-[#00D9FF]/35 text-[#75ECFF] hover:border-[#00D9FF] cursor-pointer whitespace-nowrap disabled:opacity-40"
+              >
+                <Globe className="w-3.5 h-3.5" />
+                Test Tab
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleTestOverlay()}
+                disabled={busy}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F1E36] border border-[#00D9FF]/35 text-[#75ECFF] hover:border-[#00D9FF] cursor-pointer whitespace-nowrap disabled:opacity-40"
+              >
+                Highlight Overlay
+              </button>
+              {agent.activeOverlay && (
+                <button
+                  type="button"
+                  onClick={() => void handleClearOverlay()}
+                  disabled={busy}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#050912] border border-[#00D9FF]/20 text-[#91A5BE] hover:text-[#75ECFF] cursor-pointer whitespace-nowrap"
+                >
+                  Clear Overlay
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  disconnectDesktopAgent();
+                  setFeedback('Disconnected from local laptop agent.');
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EF4444]/12 border border-[#EF4444]/30 text-[#FCA5A5] hover:bg-[#EF4444]/20 cursor-pointer whitespace-nowrap"
+              >
+                <Unplug className="w-3.5 h-3.5" />
+                Disconnect
+              </button>
+            </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => void handleTestTab()}
-              disabled={busy}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F1E36] border border-[#00D9FF]/35 text-[#75ECFF] hover:border-[#00D9FF] cursor-pointer whitespace-nowrap disabled:opacity-40"
-            >
-              <Globe className="w-3.5 h-3.5" />
-              Test Browser Tab
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                disconnectDesktopAgent();
-                setFeedback('Disconnected from local laptop agent.');
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EF4444]/12 border border-[#EF4444]/30 text-[#FCA5A5] hover:bg-[#EF4444]/20 cursor-pointer whitespace-nowrap"
-            >
-              <Unplug className="w-3.5 h-3.5" />
-              Disconnect
-            </button>
+
+          <div
+            className={`rounded-xl px-3.5 py-2.5 border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+              agent.safety?.paused
+                ? 'bg-[#EF4444]/10 border-[#EF4444]/40 text-[#FCA5A5]'
+                : 'bg-[#22C55E]/8 border-[#22C55E]/25 text-[#BBF7D0]'
+            }`}
+          >
+            <div className="space-y-0.5 min-w-0">
+              <p className="font-medium">
+                {agent.safety?.paused
+                  ? `Safety Pause Active (${agent.safety.triggerType || 'kill_switch'})`
+                  : 'Safety Armed · Approval gate ON · Esc×2 & mouse takeover active'}
+              </p>
+              <p className="text-[11px] opacity-85 truncate">
+                {agent.safety?.paused
+                  ? agent.safety.reason || 'All mouse & keyboard control halted until resumed.'
+                  : 'Every GUI click, type, hotkey, and scroll asks your approval first. Press Esc twice or move your mouse to pause.'}
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleRefreshSafety()}
+                disabled={busy}
+                className="px-2.5 py-1.5 rounded-lg bg-[#050912]/70 border border-current/25 text-[11px] font-medium hover:opacity-100 opacity-85 cursor-pointer whitespace-nowrap disabled:opacity-40"
+              >
+                Status
+              </button>
+              {agent.safety?.paused ? (
+                <button
+                  type="button"
+                  onClick={() => void handleResumeAgent()}
+                  disabled={busy}
+                  className="px-3 py-1.5 rounded-lg bg-[#22C55E] text-[#050912] text-[11px] font-semibold hover:bg-[#4ADE80] cursor-pointer whitespace-nowrap disabled:opacity-40"
+                >
+                  Resume Agent
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleKillSwitch()}
+                  disabled={busy}
+                  className="px-3 py-1.5 rounded-lg bg-[#EF4444] text-white text-[11px] font-semibold hover:bg-[#F87171] cursor-pointer whitespace-nowrap disabled:opacity-40"
+                >
+                  Kill Switch (Stop)
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -1072,13 +1199,24 @@ interface SettingsProps {
   activeSpeaker?: ActiveSpeakerInfo | null;
   onSaveVoiceProfile?: (input: {
     id?: string;
+    speakerId?: string;
     name: string;
     relationship: VoiceRelationship;
     notes: string;
     fingerprintJson: string;
     sampleCount: number;
     isPrimary: boolean;
-  }) => Promise<void>;
+    consentStatus?: 'granted' | 'pending' | 'revoked';
+    enrolledAt?: string;
+    lastRecognizedAt?: string;
+  }) => Promise<string | undefined>;
+  onRenameVoiceProfile?: (
+    id: string,
+    name: string,
+    relationship?: VoiceRelationship,
+    notes?: string
+  ) => Promise<void>;
+  onSetVoiceConsent?: (id: string, consentStatus: 'granted' | 'pending' | 'revoked') => Promise<void>;
   onDeleteVoiceProfile?: (id: string) => Promise<void>;
   onSelectActiveSpeaker?: (speaker: ActiveSpeakerInfo | null) => void;
 }
@@ -1091,6 +1229,8 @@ export const SettingsView: React.FC<SettingsProps> = ({
   voiceProfiles = [],
   activeSpeaker = null,
   onSaveVoiceProfile,
+  onRenameVoiceProfile,
+  onSetVoiceConsent,
   onDeleteVoiceProfile,
   onSelectActiveSpeaker,
 }) => {
@@ -1268,7 +1408,16 @@ export const SettingsView: React.FC<SettingsProps> = ({
           <VoiceProfilesPanel
             profiles={voiceProfiles}
             activeSpeaker={activeSpeaker}
+            highThreshold={draft.voiceHighThreshold}
+            mediumThreshold={draft.voiceMediumThreshold}
+            onUpdateThresholds={(high, medium) => {
+              const patch = { voiceHighThreshold: high, voiceMediumThreshold: medium };
+              setDraft((prev) => ({ ...prev, ...patch }));
+              void onSave(patch);
+            }}
             onSaveProfile={onSaveVoiceProfile}
+            onRenameProfile={onRenameVoiceProfile}
+            onSetConsent={onSetVoiceConsent}
             onDeleteProfile={onDeleteVoiceProfile}
             onSelectActiveSpeaker={onSelectActiveSpeaker}
           />

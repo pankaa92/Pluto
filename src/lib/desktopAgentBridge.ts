@@ -1,3 +1,49 @@
+export interface DesktopOverlaySpec {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  label?: string;
+  color?: string;
+  durationMs?: number;
+  expiresAt?: number;
+}
+
+export interface DesktopSafetyState {
+  paused: boolean;
+  reason?: string | null;
+  triggerType?: 'double_escape' | 'mouse_takeover' | 'manual_kill' | null;
+  triggeredAt?: string | null;
+  escapeWatcherMode?: string;
+  mouseWatcherActive?: boolean;
+  overlayActive?: boolean;
+  activeOverlay?: DesktopOverlaySpec | null;
+}
+
+export type DesktopGuiActionKind =
+  | 'gui_move'
+  | 'gui_click'
+  | 'gui_type'
+  | 'gui_hotkey'
+  | 'gui_scroll'
+  | 'screen_overlay';
+
+export interface DesktopGuiPayload {
+  x?: number;
+  y?: number;
+  button?: 'left' | 'right' | 'middle';
+  doubleClick?: boolean;
+  text?: string;
+  keys?: string[];
+  deltaX?: number;
+  deltaY?: number;
+  width?: number;
+  height?: number;
+  label?: string;
+  color?: string;
+  durationMs?: number;
+}
+
 export interface DesktopAgentState {
   endpoint: string;
   reachable: boolean;
@@ -8,6 +54,8 @@ export interface DesktopAgentState {
   playwrightReady?: boolean;
   capabilities: string[];
   allowlistedApps: string[];
+  safety?: DesktopSafetyState | null;
+  activeOverlay?: DesktopOverlaySpec | null;
   inIframe: boolean;
   isSafari: boolean;
   blockedByBrowserPolicy: boolean;
@@ -261,11 +309,13 @@ export async function pairDesktopAgent(
       }
 
       const caps = (await res.json()) as {
+        version?: string;
         platform?: string;
         hostname?: string;
         playwrightReady?: boolean;
         capabilities?: string[];
         allowlistedApps?: string[];
+        safety?: DesktopSafetyState;
       };
 
       memoryPairingToken = cleanToken;
@@ -274,11 +324,14 @@ export async function pairDesktopAgent(
         endpoint,
         reachable: true,
         paired: true,
+        version: caps.version || currentState.version,
         platform: caps.platform || currentState.platform,
         hostname: caps.hostname || currentState.hostname,
         playwrightReady: Boolean(caps.playwrightReady),
         capabilities: Array.isArray(caps.capabilities) ? caps.capabilities : [],
         allowlistedApps: Array.isArray(caps.allowlistedApps) ? caps.allowlistedApps : [],
+        safety: caps.safety ?? currentState.safety ?? null,
+        activeOverlay: caps.safety?.activeOverlay ?? null,
         inIframe,
         isSafari,
         blockedByBrowserPolicy: false,
@@ -326,6 +379,11 @@ export interface DesktopExecutionResult {
   mode?: string;
   detail?: string;
   error?: string;
+  killed?: boolean;
+  takeover?: boolean;
+  requiresApproval?: boolean;
+  overlay?: DesktopOverlaySpec | null;
+  safety?: DesktopSafetyState;
   screenshotBase64?: string;
   screenshotMimeType?: string;
 }
@@ -335,6 +393,8 @@ export async function executeOnDesktopAgent(payload: {
   command?: string;
   launchUrl?: string;
   actionKind?: string;
+  approved?: boolean;
+  gui?: DesktopGuiPayload;
 }): Promise<DesktopExecutionResult> {
   if (!currentState.paired || !memoryPairingToken) {
     return { executed: false, error: 'Local desktop agent is not paired.' };
@@ -359,9 +419,26 @@ export async function executeOnDesktopAgent(payload: {
       mode?: string;
       detail?: string;
       error?: string;
+      killed?: boolean;
+      takeover?: boolean;
+      requiresApproval?: boolean;
+      overlay?: DesktopOverlaySpec | null;
+      safety?: DesktopSafetyState;
       screenshotBase64?: string;
       screenshotMimeType?: string;
     };
+
+    if (data.safety) {
+      currentState = {
+        ...currentState,
+        safety: data.safety,
+        activeOverlay: data.overlay ?? data.safety.activeOverlay ?? currentState.activeOverlay,
+      };
+      notifyListeners();
+    } else if (data.overlay) {
+      currentState = { ...currentState, activeOverlay: data.overlay };
+      notifyListeners();
+    }
 
     if (!res.ok || !data.ok) {
       if (res.status === 401) {
@@ -369,6 +446,10 @@ export async function executeOnDesktopAgent(payload: {
       }
       return {
         executed: false,
+        killed: data.killed,
+        takeover: data.takeover,
+        requiresApproval: data.requiresApproval,
+        safety: data.safety,
         error: data.error || `Desktop agent returned HTTP ${res.status}`,
       };
     }
@@ -377,6 +458,8 @@ export async function executeOnDesktopAgent(payload: {
       executed: true,
       mode: data.mode,
       detail: data.detail || 'Executed on local desktop agent.',
+      overlay: data.overlay,
+      safety: data.safety,
       screenshotBase64: data.screenshotBase64,
       screenshotMimeType: data.screenshotMimeType,
     };
@@ -388,6 +471,166 @@ export async function executeOnDesktopAgent(payload: {
       executed: false,
       error: err instanceof Error ? err.message : 'Lost connection to desktop agent.',
     };
+  }
+}
+
+export async function fetchDesktopSafetyStatus(): Promise<DesktopSafetyState | null> {
+  if (!currentState.paired || !memoryPairingToken) return null;
+  const endpoint = normalizeLoopbackAgentEndpoint(currentState.endpoint);
+  try {
+    const res = await fetch(`${endpoint}/safety/status`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${memoryPairingToken}` },
+    });
+    if (!res.ok) {
+      if (res.status === 401) disconnectDesktopAgent();
+      return null;
+    }
+    const data = (await res.json()) as { ok?: boolean; safety?: DesktopSafetyState };
+    if (data.ok && data.safety) {
+      currentState = {
+        ...currentState,
+        safety: data.safety,
+        activeOverlay: data.safety.activeOverlay ?? null,
+      };
+      notifyListeners();
+      return data.safety;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export async function killDesktopAgent(
+  reason = 'Kill switch triggered from PLUTO UI.'
+): Promise<{ ok: boolean; safety?: DesktopSafetyState; error?: string }> {
+  if (!currentState.paired || !memoryPairingToken) {
+    return { ok: false, error: 'Local desktop agent is not paired.' };
+  }
+  const endpoint = normalizeLoopbackAgentEndpoint(currentState.endpoint);
+  try {
+    const res = await fetch(`${endpoint}/kill`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${memoryPairingToken}`,
+      },
+      body: JSON.stringify({ reason }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      safety?: DesktopSafetyState;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      if (res.status === 401) disconnectDesktopAgent();
+      return { ok: false, error: data.error || 'Failed to engage kill switch.' };
+    }
+    currentState = { ...currentState, safety: data.safety ?? null, activeOverlay: null };
+    notifyListeners();
+    return { ok: true, safety: data.safety };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Agent unreachable.' };
+  }
+}
+
+export async function resumeDesktopAgent(): Promise<{
+  ok: boolean;
+  safety?: DesktopSafetyState;
+  error?: string;
+}> {
+  if (!currentState.paired || !memoryPairingToken) {
+    return { ok: false, error: 'Local desktop agent is not paired.' };
+  }
+  const endpoint = normalizeLoopbackAgentEndpoint(currentState.endpoint);
+  try {
+    const res = await fetch(`${endpoint}/safety/resume`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${memoryPairingToken}` },
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      safety?: DesktopSafetyState;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      if (res.status === 401) disconnectDesktopAgent();
+      return { ok: false, error: data.error || 'Failed to resume desktop agent.' };
+    }
+    currentState = { ...currentState, safety: data.safety ?? null };
+    notifyListeners();
+    return { ok: true, safety: data.safety };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Agent unreachable.' };
+  }
+}
+
+export async function showDesktopOverlay(
+  spec: DesktopOverlaySpec
+): Promise<{ ok: boolean; mode?: string; overlay?: DesktopOverlaySpec | null; error?: string }> {
+  // Always mirror locally in web state so live screen-share preview shows the annotation immediately
+  const localSpec: DesktopOverlaySpec = {
+    x: Math.round(spec.x),
+    y: Math.round(spec.y),
+    width: Math.round(spec.width || 180),
+    height: Math.round(spec.height || 56),
+    label: spec.label,
+    color: spec.color || '#00D9FF',
+    durationMs: spec.durationMs || 4500,
+    expiresAt: Date.now() + (spec.durationMs || 4500),
+  };
+  currentState = { ...currentState, activeOverlay: localSpec };
+  notifyListeners();
+
+  if (!currentState.paired || !memoryPairingToken) {
+    return { ok: true, mode: 'web_overlay_only', overlay: localSpec };
+  }
+
+  const endpoint = normalizeLoopbackAgentEndpoint(currentState.endpoint);
+  try {
+    const res = await fetch(`${endpoint}/overlay`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${memoryPairingToken}`,
+      },
+      body: JSON.stringify(localSpec),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      mode?: string;
+      overlay?: DesktopOverlaySpec | null;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return { ok: false, mode: 'web_overlay_only', overlay: localSpec, error: data.error };
+    }
+    currentState = { ...currentState, activeOverlay: data.overlay ?? localSpec };
+    notifyListeners();
+    return { ok: true, mode: data.mode, overlay: data.overlay ?? localSpec };
+  } catch (err) {
+    return {
+      ok: true,
+      mode: 'web_overlay_only',
+      overlay: localSpec,
+      error: err instanceof Error ? err.message : undefined,
+    };
+  }
+}
+
+export async function clearDesktopOverlay(): Promise<void> {
+  currentState = { ...currentState, activeOverlay: null };
+  notifyListeners();
+  if (!currentState.paired || !memoryPairingToken) return;
+  const endpoint = normalizeLoopbackAgentEndpoint(currentState.endpoint);
+  try {
+    await fetch(`${endpoint}/overlay/clear`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${memoryPairingToken}` },
+    });
+  } catch {
+    // ignore unreachable clear
   }
 }
 

@@ -162,16 +162,20 @@
     },
     "VoiceProfile": {
       "title": "VoiceProfile",
-      "description": "Enrolled acoustic voiceprint profile enabling PLUTO to recognize who is speaking (owner, wife, family, or guest).",
+      "description": "Encrypted acoustic voiceprint profile enabling PLUTO to recognize enrolled speakers with explicit consent.",
       "type": "object",
       "properties": {
         "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "speakerId": { "type": "string", "maxLength": 80 },
         "name": { "type": "string", "maxLength": 80 },
         "relationship": { "type": "string", "enum": ["self", "wife", "husband", "family", "friend", "guest"] },
         "notes": { "type": "string", "maxLength": 400 },
         "fingerprintJson": { "type": "string", "maxLength": 4000 },
         "sampleCount": { "type": "integer" },
         "isPrimary": { "type": "boolean" },
+        "consentStatus": { "type": "string", "enum": ["granted", "pending", "revoked"] },
+        "enrolledAt": { "type": "string", "maxLength": 64 },
+        "lastRecognizedAt": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

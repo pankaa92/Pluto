@@ -11,7 +11,7 @@ export type NavSection =
   | 'devices'
   | 'settings';
 
-export type CoreState = 'idle' | 'listening' | 'thinking' | 'speaking';
+export type CoreState = 'idle' | 'listening' | 'identifying' | 'thinking' | 'speaking' | 'interrupted';
 
 export interface JarvisSettings {
   brainMode: 'hybrid' | 'online' | 'local';
@@ -30,6 +30,8 @@ export interface JarvisSettings {
   memoryEnabled: boolean;
   memoryAutoCapture: boolean;
   proactiveMode: boolean;
+  voiceHighThreshold?: number;
+  voiceMediumThreshold?: number;
 }
 
 export const DEFAULT_JARVIS_SETTINGS: JarvisSettings = {
@@ -49,6 +51,8 @@ export const DEFAULT_JARVIS_SETTINGS: JarvisSettings = {
   memoryEnabled: true,
   memoryAutoCapture: true,
   proactiveMode: true,
+  voiceHighThreshold: 0.7,
+  voiceMediumThreshold: 0.48,
 };
 
 export interface UserProfile {
@@ -187,21 +191,44 @@ export interface AppPermission {
 
 export type VoiceRelationship = 'self' | 'wife' | 'husband' | 'family' | 'friend' | 'guest';
 
+export type VoiceConsentStatus = 'granted' | 'pending' | 'revoked';
+
 export interface VoiceProfile {
   id: string;
   ownerId: string;
+  speakerId?: string;
   name: string;
   relationship: VoiceRelationship;
   notes: string;
   fingerprintJson: string;
   sampleCount: number;
   isPrimary: boolean;
+  consentStatus?: VoiceConsentStatus;
+  enrolledAt?: string;
+  lastRecognizedAt?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
 
+export type VoiceEnrollmentStage =
+  | 'ask_other_person'
+  | 'ask_other_person_name'
+  | 'invite_guest_speak'
+  | 'ask_name'
+  | 'ask_consent'
+  | 'consent_saved'
+  | 'consent_declined'
+  | 'confirm_identity';
+
+export interface InterruptedContextInfo {
+  speakerName?: string;
+  topicSummary?: string;
+  pausedText?: string;
+}
+
 export interface ActiveSpeakerInfo {
   profileId?: string;
+  speakerId?: string;
   name: string;
   relationship: VoiceRelationship;
   notes?: string;
@@ -209,6 +236,9 @@ export interface ActiveSpeakerInfo {
   confidence?: number;
   isGuest?: boolean;
   justLearned?: boolean;
+  pendingCandidateName?: string;
+  enrollmentStage?: VoiceEnrollmentStage;
+  interruptedContext?: InterruptedContextInfo;
 }
 
 // Validation limits synchronized 1:1 with firebase-blueprint.json & firestore.rules
@@ -223,8 +253,10 @@ export const LIMITS = {
   COMMAND_PAYLOAD: 500,
   ACTIVITY_DETAIL: 500,
   VISION_ANALYSIS: 8000,
+  VOICE_SPEAKER_ID: 80,
   VOICE_NAME: 80,
   VOICE_NOTES: 400,
   VOICE_FINGERPRINT: 4000,
+  VOICE_DATE: 64,
   MAX_ARRAY_ITEMS: 10,
 } as const;

@@ -332,6 +332,7 @@ function JarvisShell() {
                 activeSpeaker={store.activeSpeaker}
                 onSelectActiveSpeaker={store.setActiveSpeaker}
                 onSaveVoiceProfile={store.saveVoiceProfile}
+                onTouchVoiceLastRecognized={store.touchVoiceLastRecognized}
               />
             )}
 
@@ -435,6 +436,8 @@ function JarvisShell() {
                 voiceProfiles={store.voiceProfiles}
                 activeSpeaker={store.activeSpeaker}
                 onSaveVoiceProfile={store.saveVoiceProfile}
+                onRenameVoiceProfile={store.renameVoiceProfile}
+                onSetVoiceConsent={store.setVoiceConsent}
                 onDeleteVoiceProfile={store.deleteVoiceProfile}
                 onSelectActiveSpeaker={store.setActiveSpeaker}
               />

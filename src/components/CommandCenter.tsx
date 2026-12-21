@@ -35,10 +35,20 @@ import { JarvisCore } from './JarvisCore';
 import { isHindiOrHinglishText, pickIndianBrowserVoice } from '../lib/voiceUtils';
 import {
   compareVoiceprints,
+  DEFAULT_VOICE_THRESHOLDS,
   extractIntroducedSpeaker,
+  extractNamedGuestFromReply,
+  findProfileByName,
   formatRelationshipLabel,
   identifySpeakerFromBlob,
+  isCleanVoiceSample,
+  isConfirmationNo,
+  isConfirmationYes,
+  isLikelyValidPersonName,
+  isPhantomAudioTranscript,
+  isWakeCallPluto,
   mergeVoiceprints,
+  normalizeVoiceThresholds,
   parseFingerprint,
   type VoiceFingerprint,
 } from '../lib/voiceIdentity';
@@ -63,11 +73,13 @@ import type {
   ChatMessage,
   CoreState,
   ExecutedActionRecord,
+  InterruptedContextInfo,
   JarvisSettings,
   MemoryItem,
   NavSection,
   SmartDevice,
   TaskItem,
+  VoiceConsentStatus,
   VoiceProfile,
   VoiceRelationship,
 } from '../types/jarvis';
@@ -117,13 +129,18 @@ interface CommandCenterProps {
   onSelectActiveSpeaker?: (speaker: ActiveSpeakerInfo | null) => void;
   onSaveVoiceProfile?: (input: {
     id?: string;
+    speakerId?: string;
     name: string;
     relationship: VoiceRelationship;
     notes: string;
     fingerprintJson: string;
     sampleCount: number;
     isPrimary: boolean;
-  }) => Promise<void>;
+    consentStatus?: VoiceConsentStatus;
+    enrolledAt?: string;
+    lastRecognizedAt?: string;
+  }) => Promise<string | undefined>;
+  onTouchVoiceLastRecognized?: (id: string) => Promise<void>;
 }
 
 interface ActiveTimer {
@@ -356,6 +373,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
   activeSpeaker = null,
   onSelectActiveSpeaker,
   onSaveVoiceProfile,
+  onTouchVoiceLastRecognized,
 }) => {
   const [input, setInput] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -379,82 +397,612 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
   const [desktopAgent, setDesktopAgent] = useState<DesktopAgentState>(() => getDesktopAgentState());
   const voiceProfilesRef = useRef<VoiceProfile[]>(voiceProfiles);
   const activeSpeakerRef = useRef<ActiveSpeakerInfo | null>(activeSpeaker);
-  const pendingUnknownVoiceRef = useRef<{
-    fingerprintJson: string;
-    capturedAt: number;
-    awaitingName: boolean;
-  } | null>(null);
+
+  type EnrollmentFlowState =
+    | { stage: 'idle' }
+    | {
+        stage: 'awaiting_other_person_confirm';
+        candidateName?: string;
+        fingerprintJson?: string;
+        capturedAt: number;
+      }
+    | {
+        stage: 'awaiting_other_person_name';
+        fingerprintJson?: string;
+        capturedAt: number;
+      }
+    | {
+        stage: 'awaiting_guest_greeting';
+        name: string;
+        relationship: VoiceRelationship;
+        existingId?: string;
+        existingSpeakerId?: string;
+        existingNotes?: string;
+        existingSamples?: number;
+        existingIsPrimary?: boolean;
+        capturedAt: number;
+      }
+    | {
+        stage: 'awaiting_name';
+        fingerprintJson?: string;
+        capturedAt: number;
+      }
+    | {
+        stage: 'awaiting_consent';
+        name: string;
+        relationship: VoiceRelationship;
+        existingId?: string;
+        existingSpeakerId?: string;
+        existingNotes?: string;
+        existingSamples?: number;
+        existingIsPrimary?: boolean;
+        fingerprintJson: string;
+        capturedAt: number;
+      }
+    | {
+        stage: 'awaiting_identity_confirm';
+        candidateProfileId: string;
+        candidateSpeakerId?: string;
+        candidateName: string;
+        candidateRel: VoiceRelationship;
+        candidateNotes?: string;
+        candidateIsPrimary: boolean;
+        confidence: number;
+        latestFpJson?: string;
+        capturedAt: number;
+      };
+
+  const enrollmentFlowRef = useRef<EnrollmentFlowState>({ stage: 'idle' });
+  const interruptedContextRef = useRef<(InterruptedContextInfo & { capturedAt: number }) | null>(
+    null
+  );
   const lastAudioFingerprintRef = useRef<VoiceFingerprint | null>(null);
   voiceProfilesRef.current = voiceProfiles;
   activeSpeakerRef.current = activeSpeaker;
+
+  const getPrimaryOwnerInfo = (): { profileId?: string; speakerId?: string; name: string; notes: string } => {
+    const primaryProfile = voiceProfilesRef.current.find((p) => p.isPrimary);
+    const fallbackName = (userName || '').trim() || 'there';
+    return {
+      profileId: primaryProfile?.id,
+      speakerId: primaryProfile?.speakerId,
+      name: primaryProfile?.name || fallbackName,
+      notes: primaryProfile?.notes || '',
+    };
+  };
+
+  const isDismissOtherPersonText = (text: string): boolean => {
+    const t = text.trim();
+    if (!t) return false;
+    return (
+      isConfirmationNo(t) ||
+      /\b(?:just\s+me|only\s+me|no\s*one|nobody|background|tv|television|video|movie|phone|speaker|never\s*mind|cancel|koi\s+nahi|sirf\s+main|akela|akeli|nahi|nope|chhodo|rehne\s+do|bas\s+main)\b/i.test(
+        t
+      )
+    );
+  };
+
+  const getFreshInterruptedContext = (consume = false): InterruptedContextInfo | undefined => {
+    const ctx = interruptedContextRef.current;
+    if (!ctx || Date.now() - ctx.capturedAt > 180_000) {
+      interruptedContextRef.current = null;
+      return undefined;
+    }
+    if (consume) interruptedContextRef.current = null;
+    return {
+      speakerName: ctx.speakerName,
+      topicSummary: ctx.topicSummary,
+      pausedText: ctx.pausedText,
+    };
+  };
 
   const tryEnrollPendingVoiceFromText = (
     utteranceText: string,
     latestFp?: VoiceFingerprint | null
   ): ActiveSpeakerInfo | null => {
-    const pending = pendingUnknownVoiceRef.current;
-    const isFresh = Boolean(pending && Date.now() - pending.capturedAt < 120_000);
-    const intro = extractIntroducedSpeaker(
-      utteranceText,
-      Boolean(isFresh && pending?.awaitingName)
-    );
-    if (!intro) return null;
+    const flow = enrollmentFlowRef.current;
+    const isFreshFlow = flow.stage !== 'idle' && Date.now() - flow.capturedAt < 180_000;
+    if (flow.stage !== 'idle' && !isFreshFlow) {
+      enrollmentFlowRef.current = { stage: 'idle' };
+    }
 
-    const ownerFirst = (userName || '').trim().split(/\s+/)[0]?.toLowerCase() || '';
+    const ownerInfo = getPrimaryOwnerInfo();
+    const ownerFirst = (ownerInfo.name || '').trim().split(/\s+/)[0]?.toLowerCase() || '';
+
+    // 0a. Primary user answers whether anyone else is with them and wants to talk to PLUTO
+    if (isFreshFlow && flow.stage === 'awaiting_other_person_confirm') {
+      if (isDismissOtherPersonText(utteranceText)) {
+        enrollmentFlowRef.current = { stage: 'idle' };
+        const resumeCtx = getFreshInterruptedContext(true);
+        const ownerActive: ActiveSpeakerInfo = {
+          profileId: ownerInfo.profileId,
+          speakerId: ownerInfo.speakerId,
+          name: ownerInfo.name,
+          relationship: 'self',
+          notes: ownerInfo.notes,
+          isPrimary: true,
+          confidence: 1,
+          isGuest: false,
+          interruptedContext: resumeCtx,
+        };
+        activeSpeakerRef.current = ownerActive;
+        onSelectActiveSpeaker?.(ownerActive);
+        setSpokenStatus(`Speaking with: ${ownerInfo.name}`);
+        return ownerActive;
+      }
+
+      const namedGuest = extractNamedGuestFromReply(utteranceText, false);
+      if (namedGuest && isLikelyValidPersonName(namedGuest.name)) {
+        if (ownerFirst && namedGuest.name.trim().toLowerCase() === ownerFirst) {
+          enrollmentFlowRef.current = { stage: 'idle' };
+          const ownerActive: ActiveSpeakerInfo = {
+            profileId: ownerInfo.profileId,
+            speakerId: ownerInfo.speakerId,
+            name: ownerInfo.name,
+            relationship: 'self',
+            notes: ownerInfo.notes,
+            isPrimary: true,
+            confidence: 1,
+            isGuest: false,
+            interruptedContext: getFreshInterruptedContext(true),
+          };
+          activeSpeakerRef.current = ownerActive;
+          onSelectActiveSpeaker?.(ownerActive);
+          return ownerActive;
+        }
+        const existingGuest = findProfileByName(voiceProfilesRef.current, namedGuest.name);
+        enrollmentFlowRef.current = {
+          stage: 'awaiting_guest_greeting',
+          name: existingGuest?.name || namedGuest.name,
+          relationship: existingGuest?.relationship || namedGuest.relationship || 'guest',
+          existingId: existingGuest?.id,
+          existingSpeakerId: existingGuest?.speakerId,
+          existingNotes: existingGuest?.notes,
+          existingSamples: existingGuest?.sampleCount,
+          existingIsPrimary: existingGuest?.isPrimary,
+          capturedAt: Date.now(),
+        };
+        const inviteInfo: ActiveSpeakerInfo = {
+          profileId: existingGuest?.id,
+          speakerId: existingGuest?.speakerId,
+          name: existingGuest?.name || namedGuest.name,
+          relationship: existingGuest?.relationship || namedGuest.relationship || 'guest',
+          notes: existingGuest?.notes || '',
+          isPrimary: false,
+          isGuest: false,
+          enrollmentStage: 'invite_guest_speak',
+          interruptedContext: getFreshInterruptedContext(false),
+        };
+        activeSpeakerRef.current = inviteInfo;
+        onSelectActiveSpeaker?.(inviteInfo);
+        setSpokenStatus(`Inviting ${inviteInfo.name} to speak…`);
+        return inviteInfo;
+      }
+
+      if (isConfirmationYes(utteranceText)) {
+        enrollmentFlowRef.current = {
+          stage: 'awaiting_other_person_name',
+          fingerprintJson: flow.fingerprintJson,
+          capturedAt: Date.now(),
+        };
+        const askNameInfo: ActiveSpeakerInfo = {
+          profileId: ownerInfo.profileId,
+          speakerId: ownerInfo.speakerId,
+          name: ownerInfo.name,
+          relationship: 'self',
+          notes: ownerInfo.notes,
+          isPrimary: true,
+          isGuest: false,
+          enrollmentStage: 'ask_other_person_name',
+          interruptedContext: getFreshInterruptedContext(false),
+        };
+        activeSpeakerRef.current = askNameInfo;
+        onSelectActiveSpeaker?.(askNameInfo);
+        setSpokenStatus('Asking who wants to speak…');
+        return askNameInfo;
+      }
+    }
+
+    // 0b. Primary user gives the other person's name on the follow-up turn
+    if (isFreshFlow && flow.stage === 'awaiting_other_person_name') {
+      if (isDismissOtherPersonText(utteranceText)) {
+        enrollmentFlowRef.current = { stage: 'idle' };
+        const ownerActive: ActiveSpeakerInfo = {
+          profileId: ownerInfo.profileId,
+          speakerId: ownerInfo.speakerId,
+          name: ownerInfo.name,
+          relationship: 'self',
+          notes: ownerInfo.notes,
+          isPrimary: true,
+          confidence: 1,
+          isGuest: false,
+          interruptedContext: getFreshInterruptedContext(true),
+        };
+        activeSpeakerRef.current = ownerActive;
+        onSelectActiveSpeaker?.(ownerActive);
+        setSpokenStatus(`Speaking with: ${ownerInfo.name}`);
+        return ownerActive;
+      }
+
+      const namedGuest = extractNamedGuestFromReply(utteranceText, true);
+      if (namedGuest && isLikelyValidPersonName(namedGuest.name)) {
+        if (ownerFirst && namedGuest.name.trim().toLowerCase() === ownerFirst) {
+          enrollmentFlowRef.current = { stage: 'idle' };
+          const ownerActive: ActiveSpeakerInfo = {
+            profileId: ownerInfo.profileId,
+            speakerId: ownerInfo.speakerId,
+            name: ownerInfo.name,
+            relationship: 'self',
+            notes: ownerInfo.notes,
+            isPrimary: true,
+            confidence: 1,
+            isGuest: false,
+            interruptedContext: getFreshInterruptedContext(true),
+          };
+          activeSpeakerRef.current = ownerActive;
+          onSelectActiveSpeaker?.(ownerActive);
+          return ownerActive;
+        }
+        const existingGuest = findProfileByName(voiceProfilesRef.current, namedGuest.name);
+        enrollmentFlowRef.current = {
+          stage: 'awaiting_guest_greeting',
+          name: existingGuest?.name || namedGuest.name,
+          relationship: existingGuest?.relationship || namedGuest.relationship || 'guest',
+          existingId: existingGuest?.id,
+          existingSpeakerId: existingGuest?.speakerId,
+          existingNotes: existingGuest?.notes,
+          existingSamples: existingGuest?.sampleCount,
+          existingIsPrimary: existingGuest?.isPrimary,
+          capturedAt: Date.now(),
+        };
+        const inviteInfo: ActiveSpeakerInfo = {
+          profileId: existingGuest?.id,
+          speakerId: existingGuest?.speakerId,
+          name: existingGuest?.name || namedGuest.name,
+          relationship: existingGuest?.relationship || namedGuest.relationship || 'guest',
+          notes: existingGuest?.notes || '',
+          isPrimary: false,
+          isGuest: false,
+          enrollmentStage: 'invite_guest_speak',
+          interruptedContext: getFreshInterruptedContext(false),
+        };
+        activeSpeakerRef.current = inviteInfo;
+        onSelectActiveSpeaker?.(inviteInfo);
+        setSpokenStatus(`Inviting ${inviteInfo.name} to speak…`);
+        return inviteInfo;
+      }
+    }
+
+    // 0c. Invited guest takes the mic — greet them by name, capture clean voice sample, ask consent if new
+    if (isFreshFlow && flow.stage === 'awaiting_guest_greeting') {
+      if (isDismissOtherPersonText(utteranceText)) {
+        enrollmentFlowRef.current = { stage: 'idle' };
+        const ownerActive: ActiveSpeakerInfo = {
+          profileId: ownerInfo.profileId,
+          speakerId: ownerInfo.speakerId,
+          name: ownerInfo.name,
+          relationship: 'self',
+          notes: ownerInfo.notes,
+          isPrimary: true,
+          confidence: 1,
+          isGuest: false,
+          interruptedContext: getFreshInterruptedContext(true),
+        };
+        activeSpeakerRef.current = ownerActive;
+        onSelectActiveSpeaker?.(ownerActive);
+        return ownerActive;
+      }
+
+      const existingGuest =
+        (flow.existingId
+          ? voiceProfilesRef.current.find((p) => p.id === flow.existingId)
+          : undefined) || findProfileByName(voiceProfilesRef.current, flow.name);
+
+      if (existingGuest && existingGuest.consentStatus !== 'revoked') {
+        const existingFp = parseFingerprint(existingGuest.fingerprintJson);
+        const voiceMatches =
+          !latestFp || !existingFp || compareVoiceprints(existingFp, latestFp) >= 0.4;
+        if (voiceMatches) {
+          enrollmentFlowRef.current = { stage: 'idle' };
+          void onTouchVoiceLastRecognized?.(existingGuest.id);
+          const returningGuest: ActiveSpeakerInfo = {
+            profileId: existingGuest.id,
+            speakerId: existingGuest.speakerId,
+            name: existingGuest.name,
+            relationship: existingGuest.relationship,
+            notes: existingGuest.notes || '',
+            isPrimary: Boolean(existingGuest.isPrimary),
+            confidence: 0.95,
+            isGuest: false,
+            interruptedContext: getFreshInterruptedContext(true),
+          };
+          activeSpeakerRef.current = returningGuest;
+          onSelectActiveSpeaker?.(returningGuest);
+          setSpokenStatus(
+            `Speaking with: ${returningGuest.name} (${formatRelationshipLabel(returningGuest.relationship)})`
+          );
+          return returningGuest;
+        }
+      }
+
+      if (latestFp && isCleanVoiceSample(latestFp, 8) && onSaveVoiceProfile) {
+        enrollmentFlowRef.current = {
+          stage: 'awaiting_consent',
+          name: flow.name,
+          relationship: flow.relationship,
+          existingId: existingGuest?.id,
+          existingSpeakerId: existingGuest?.speakerId,
+          existingNotes: existingGuest?.notes,
+          existingSamples: existingGuest?.sampleCount,
+          existingIsPrimary: existingGuest?.isPrimary,
+          fingerprintJson: JSON.stringify(latestFp),
+          capturedAt: Date.now(),
+        };
+        const askConsentInfo: ActiveSpeakerInfo = {
+          name: flow.name,
+          relationship: flow.relationship,
+          notes: existingGuest?.notes || '',
+          isPrimary: false,
+          isGuest: false,
+          enrollmentStage: 'ask_consent',
+          interruptedContext: getFreshInterruptedContext(false),
+        };
+        activeSpeakerRef.current = askConsentInfo;
+        onSelectActiveSpeaker?.(askConsentInfo);
+        setSpokenStatus(`Nice to meet you, ${flow.name} — awaiting consent`);
+        return askConsentInfo;
+      }
+
+      // Even if the sample was too short for embedding, still address them by their real name (never Pankaj)
+      enrollmentFlowRef.current = { stage: 'idle' };
+      const guestSession: ActiveSpeakerInfo = {
+        profileId: existingGuest?.id,
+        speakerId: existingGuest?.speakerId,
+        name: flow.name,
+        relationship: flow.relationship,
+        notes: existingGuest?.notes || '',
+        isPrimary: false,
+        isGuest: false,
+        interruptedContext: getFreshInterruptedContext(true),
+      };
+      activeSpeakerRef.current = guestSession;
+      onSelectActiveSpeaker?.(guestSession);
+      setSpokenStatus(`Speaking with: ${guestSession.name} (${formatRelationshipLabel(flow.relationship)})`);
+      return guestSession;
+    }
+
+    // 1. Handle explicit YES / NO response to voice-enrollment consent question
+    if (isFreshFlow && flow.stage === 'awaiting_consent') {
+      if (isConfirmationYes(utteranceText)) {
+        const pendingFp = parseFingerprint(flow.fingerprintJson);
+        const usableFp =
+          (latestFp && isCleanVoiceSample(latestFp, 8) ? latestFp : null) || pendingFp;
+        let savedSamples = Math.min(50, (flow.existingSamples || 0) + 1);
+        if (onSaveVoiceProfile && usableFp && isLikelyValidPersonName(flow.name)) {
+          let combinedFp: VoiceFingerprint = usableFp;
+          if (pendingFp && latestFp && isCleanVoiceSample(latestFp, 8) && compareVoiceprints(pendingFp, latestFp) >= 0.4) {
+            combinedFp = mergeVoiceprints(pendingFp, 1, latestFp);
+            savedSamples = Math.min(50, (flow.existingSamples || 0) + 2);
+          }
+          void onSaveVoiceProfile({
+            id: flow.existingId,
+            speakerId: flow.existingSpeakerId,
+            name: flow.name,
+            relationship: flow.relationship,
+            notes: flow.existingNotes || '',
+            fingerprintJson: JSON.stringify(combinedFp),
+            sampleCount: savedSamples,
+            isPrimary: Boolean(flow.existingIsPrimary),
+            consentStatus: 'granted',
+          });
+        }
+        enrollmentFlowRef.current = { stage: 'idle' };
+        const resumeCtx = getFreshInterruptedContext(true);
+        const savedInfo: ActiveSpeakerInfo = {
+          profileId: flow.existingId,
+          speakerId: flow.existingSpeakerId,
+          name: flow.name,
+          relationship: flow.relationship,
+          notes: flow.existingNotes || '',
+          isPrimary: Boolean(flow.existingIsPrimary),
+          confidence: 1,
+          isGuest: false,
+          justLearned: true,
+          enrollmentStage: 'consent_saved',
+          interruptedContext: resumeCtx,
+        };
+        activeSpeakerRef.current = savedInfo;
+        onSelectActiveSpeaker?.(savedInfo);
+        setSpokenStatus(`Voice saved: ${savedInfo.name} (encrypted)`);
+        return savedInfo;
+      }
+
+      if (isConfirmationNo(utteranceText)) {
+        enrollmentFlowRef.current = { stage: 'idle' };
+        const resumeCtx = getFreshInterruptedContext(true);
+        const declinedInfo: ActiveSpeakerInfo = {
+          name: flow.name,
+          relationship: flow.relationship,
+          notes: '',
+          isPrimary: false,
+          isGuest: false,
+          enrollmentStage: 'consent_declined',
+          interruptedContext: resumeCtx,
+        };
+        activeSpeakerRef.current = declinedInfo;
+        onSelectActiveSpeaker?.(declinedInfo);
+        setSpokenStatus(`Okay — won’t save ${flow.name}’s voice`);
+        return declinedInfo;
+      }
+    }
+
+    // 2. Handle explicit YES / NO response to medium-confidence identity confirmation
+    if (isFreshFlow && flow.stage === 'awaiting_identity_confirm') {
+      if (isConfirmationYes(utteranceText)) {
+        const confirmedId = flow.candidateProfileId;
+        void onTouchVoiceLastRecognized?.(confirmedId);
+        // Optional safe enrichment only if existing profile has granted consent
+        const existingProfile = voiceProfilesRef.current.find((p) => p.id === confirmedId);
+        const newFp = latestFp || (flow.latestFpJson ? parseFingerprint(flow.latestFpJson) : null);
+        if (
+          existingProfile &&
+          existingProfile.consentStatus !== 'revoked' &&
+          onSaveVoiceProfile &&
+          newFp &&
+          isCleanVoiceSample(newFp, 6)
+        ) {
+          const oldFp = parseFingerprint(existingProfile.fingerprintJson);
+          if (oldFp && compareVoiceprints(oldFp, newFp) >= 0.42) {
+            const merged = mergeVoiceprints(oldFp, existingProfile.sampleCount || 1, newFp);
+            void onSaveVoiceProfile({
+              id: existingProfile.id,
+              speakerId: existingProfile.speakerId,
+              name: existingProfile.name,
+              relationship: existingProfile.relationship,
+              notes: existingProfile.notes,
+              fingerprintJson: JSON.stringify(merged),
+              sampleCount: Math.min(50, (existingProfile.sampleCount || 1) + 1),
+              isPrimary: existingProfile.isPrimary,
+              consentStatus: 'granted',
+              enrolledAt: existingProfile.enrolledAt,
+            });
+          }
+        }
+        enrollmentFlowRef.current = { stage: 'idle' };
+        const resumeCtx = getFreshInterruptedContext(true);
+        const confirmedInfo: ActiveSpeakerInfo = {
+          profileId: flow.candidateProfileId,
+          speakerId: flow.candidateSpeakerId,
+          name: flow.candidateName,
+          relationship: flow.candidateRel,
+          notes: flow.candidateNotes || '',
+          isPrimary: flow.candidateIsPrimary,
+          confidence: flow.confidence,
+          isGuest: false,
+          interruptedContext: resumeCtx,
+        };
+        activeSpeakerRef.current = confirmedInfo;
+        onSelectActiveSpeaker?.(confirmedInfo);
+        setSpokenStatus(`Confirmed: ${confirmedInfo.name}`);
+        return confirmedInfo;
+      }
+
+      if (isConfirmationNo(utteranceText)) {
+        // Never assign wrong identity — ask their actual name instead
+        enrollmentFlowRef.current = {
+          stage: 'awaiting_name',
+          fingerprintJson: flow.latestFpJson,
+          capturedAt: Date.now(),
+        };
+        const askInfo: ActiveSpeakerInfo = {
+          name: 'Guest',
+          relationship: 'guest',
+          notes: '',
+          isPrimary: false,
+          isGuest: true,
+          enrollmentStage: 'ask_name',
+          interruptedContext: getFreshInterruptedContext(false),
+        };
+        activeSpeakerRef.current = askInfo;
+        onSelectActiveSpeaker?.(askInfo);
+        setSpokenStatus('Asking speaker’s name…');
+        return askInfo;
+      }
+    }
+
+    // 3. Detect explicit self-introduction (e.g. "I'm Rahul" or bare "Rahul" when awaiting name)
+    const awaitingName = isFreshFlow && flow.stage === 'awaiting_name';
+    const intro = extractIntroducedSpeaker(utteranceText, awaitingName);
+    if (!intro || !isLikelyValidPersonName(intro.name)) return null;
+
     const isOwnerSelfIntro = Boolean(ownerFirst && intro.name.trim().toLowerCase() === ownerFirst);
 
-    const activeFp = latestFp || (isFresh ? parseFingerprint(pending!.fingerprintJson) : null);
-    const pendingFp = isFresh ? parseFingerprint(pending!.fingerprintJson) : null;
-    const existing = voiceProfilesRef.current.find(
-      (p) => p.name.trim().toLowerCase() === intro.name.trim().toLowerCase()
-    );
+    const pendingFp =
+      isFreshFlow && flow.stage === 'awaiting_name' && flow.fingerprintJson
+        ? parseFingerprint(flow.fingerprintJson)
+        : null;
+    const activeFp = latestFp || pendingFp;
+    const existing = findProfileByName(voiceProfilesRef.current, intro.name);
     const finalRel: VoiceRelationship =
       existing?.relationship || intro.relationship || (isOwnerSelfIntro ? 'self' : 'guest');
     const finalIsPrimary = existing ? existing.isPrimary : isOwnerSelfIntro;
 
-    if (onSaveVoiceProfile && activeFp) {
-      let combinedFp: VoiceFingerprint = activeFp;
-      let addedSamples = 1;
-      if (pendingFp && latestFp && compareVoiceprints(pendingFp, latestFp) >= 0.42) {
-        combinedFp = mergeVoiceprints(pendingFp, 1, latestFp);
-        addedSamples = 2;
+    // If person is already enrolled with consent and their voice is present, switch directly without duplicate prompt
+    if (existing && existing.consentStatus !== 'revoked') {
+      const existingFp = parseFingerprint(existing.fingerprintJson);
+      const voiceMatches =
+        !activeFp || !existingFp || compareVoiceprints(existingFp, activeFp) >= 0.4;
+      if (voiceMatches || isOwnerSelfIntro) {
+        enrollmentFlowRef.current = { stage: 'idle' };
+        void onTouchVoiceLastRecognized?.(existing.id);
+        const returningInfo: ActiveSpeakerInfo = {
+          profileId: existing.id,
+          speakerId: existing.speakerId,
+          name: existing.name,
+          relationship: finalRel,
+          notes: existing.notes || '',
+          isPrimary: finalIsPrimary,
+          confidence: 0.95,
+          isGuest: false,
+          interruptedContext: getFreshInterruptedContext(true),
+        };
+        activeSpeakerRef.current = returningInfo;
+        onSelectActiveSpeaker?.(returningInfo);
+        setSpokenStatus(`Speaking with: ${returningInfo.name} (${formatRelationshipLabel(finalRel)})`);
+        return returningInfo;
       }
-      const existingFp = existing ? parseFingerprint(existing.fingerprintJson) : null;
-      const finalFp =
-        existingFp && compareVoiceprints(existingFp, combinedFp) >= 0.35
-          ? mergeVoiceprints(existingFp, existing!.sampleCount || 1, combinedFp)
-          : combinedFp;
-      const finalSamples = Math.min(50, (existing?.sampleCount || 0) + addedSamples);
-      void onSaveVoiceProfile({
-        id: existing?.id,
+    }
+
+    // For a new speaker (or unenrolled voice sample), ask explicit consent before saving voiceprint
+    if (activeFp && isCleanVoiceSample(activeFp, 8) && onSaveVoiceProfile && !isOwnerSelfIntro) {
+      let mergedCandidate: VoiceFingerprint = activeFp;
+      if (pendingFp && latestFp && isCleanVoiceSample(latestFp, 8) && compareVoiceprints(pendingFp, latestFp) >= 0.38) {
+        mergedCandidate = mergeVoiceprints(pendingFp, 1, latestFp);
+      }
+      enrollmentFlowRef.current = {
+        stage: 'awaiting_consent',
+        name: existing?.name || intro.name,
+        relationship: finalRel,
+        existingId: existing?.id,
+        existingSpeakerId: existing?.speakerId,
+        existingNotes: existing?.notes,
+        existingSamples: existing?.sampleCount,
+        existingIsPrimary: existing?.isPrimary,
+        fingerprintJson: JSON.stringify(mergedCandidate),
+        capturedAt: Date.now(),
+      };
+      const consentPromptInfo: ActiveSpeakerInfo = {
         name: existing?.name || intro.name,
         relationship: finalRel,
         notes: existing?.notes || '',
-        fingerprintJson: JSON.stringify(finalFp),
-        sampleCount: finalSamples,
-        isPrimary: finalIsPrimary,
-      });
+        isPrimary: false,
+        isGuest: false,
+        enrollmentStage: 'ask_consent',
+        interruptedContext: getFreshInterruptedContext(false),
+      };
+      activeSpeakerRef.current = consentPromptInfo;
+      onSelectActiveSpeaker?.(consentPromptInfo);
+      setSpokenStatus(`Nice to meet you, ${consentPromptInfo.name} — awaiting consent`);
+      return consentPromptInfo;
     }
 
-    pendingUnknownVoiceRef.current = null;
-    const learnedInfo: ActiveSpeakerInfo = {
+    // If owner introduces themselves with a clean sample and no profile yet, remember directly or keep session identity
+    enrollmentFlowRef.current = { stage: 'idle' };
+    const sessionInfo: ActiveSpeakerInfo = {
       profileId: existing?.id,
+      speakerId: existing?.speakerId,
       name: existing?.name || intro.name,
       relationship: finalRel,
       notes: existing?.notes || '',
       isPrimary: finalIsPrimary,
       confidence: 1,
       isGuest: false,
-      justLearned: !isOwnerSelfIntro,
+      interruptedContext: getFreshInterruptedContext(true),
     };
-    activeSpeakerRef.current = learnedInfo;
-    onSelectActiveSpeaker?.(learnedInfo);
-    setSpokenStatus(
-      activeFp && onSaveVoiceProfile
-        ? `Voice remembered: ${learnedInfo.name} (${formatRelationshipLabel(finalRel)})`
-        : `Speaking with: ${learnedInfo.name} (${formatRelationshipLabel(finalRel)})`
-    );
-    return learnedInfo;
+    activeSpeakerRef.current = sessionInfo;
+    onSelectActiveSpeaker?.(sessionInfo);
+    setSpokenStatus(`Speaking with: ${sessionInfo.name} (${formatRelationshipLabel(finalRel)})`);
+    return sessionInfo;
   };
 
   useEffect(() => {
@@ -769,6 +1317,15 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
 
     const triggerInterruptToListen = (seed = '') => {
       if (!bargeInActiveRef.current) return;
+      const pausedText = (bargeInTextRef.current || '').trim().slice(0, 220);
+      if (pausedText) {
+        interruptedContextRef.current = {
+          speakerName: activeSpeakerRef.current?.name || userName,
+          topicSummary: pausedText.slice(0, 120),
+          pausedText,
+          capturedAt: Date.now(),
+        };
+      }
       stopBargeInListener();
       if (cancelStreamSpeechRef.current) {
         cancelStreamSpeechRef.current();
@@ -776,7 +1333,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       }
       stopAudioPlayback();
       pendingSeedTranscriptRef.current = seed;
-      setSpokenStatus('Listening to you…');
+      setCoreState('interrupted');
+      setSpokenStatus('Interrupted — listening & checking speaker…');
       setTimeout(() => {
         if (!isCapturingRef.current && !userStoppedCaptureRef.current) {
           void startVoiceCaptureRef.current();
@@ -826,8 +1384,12 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             return;
           }
           const words = cleaned.split(/\s+/).filter(Boolean);
-          // Require 3+ distinct non-echo words so brief speaker bleed never cuts PLUTO off mid-sentence
-          if (words.length >= 3 && !isLikelySelfEcho(cleaned, bargeInTextRef.current)) {
+          const calledPluto = isWakeCallPluto(cleaned);
+          // Interrupt only on explicit "Pluto!" call (non-echo) or 5+ distinct non-echo words so speaker bleed never cuts PLUTO off
+          if (
+            (calledPluto && !isLikelySelfEcho(cleaned, bargeInTextRef.current)) ||
+            (words.length >= 5 && !isLikelySelfEcho(cleaned, bargeInTextRef.current))
+          ) {
             triggerInterruptToListen(cleaned);
           }
         };
@@ -883,11 +1445,11 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             return;
           }
 
-          // Conservative echo-safe RMS threshold so phone/laptop speaker output never cuts PLUTO off
-          const threshold = Math.max(0.14, noiseFloor * 6.5);
+          // Echo-safe RMS threshold so phone/laptop speaker output never cuts PLUTO off mid-sentence
+          const threshold = Math.max(0.19, noiseFloor * 8.5);
           if (rms > threshold) {
             loudFrames += 1;
-            if (loudFrames >= 24) {
+            if (loudFrames >= 32) {
               triggerInterruptToListen('');
               return;
             }
@@ -1010,27 +1572,32 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         }
       }, 1200);
 
-      // Guard against macOS Chrome silently dropping utterances after cancel()
+      // Guard against macOS Chrome silently dropping utterances while giving Indian voices enough time to load
       startWatchdog = setTimeout(() => {
         if (!finished && !hasStarted && !window.speechSynthesis.speaking) {
           doneOnce();
         }
-      }, 2200);
+      }, 4500);
 
-      // Activity-based stall watchdog: refreshed on every chunk start/boundary/end so long replies NEVER cut off at 18s
+      // Activity-based stall watchdog: refreshed on every chunk start/boundary/end and re-armed while speaking is active
+      let watchdogRearms = 0;
       const armStallWatchdog = (sentenceLen: number) => {
         if (speechFallbackTimerRef.current) {
           clearTimeout(speechFallbackTimerRef.current);
         }
-        const chunkBudgetMs = Math.max(9500, Math.round((sentenceLen * 150) / rate) + 4500);
-        speechFallbackTimerRef.current = setTimeout(() => {
-          if (!finished && !window.speechSynthesis.speaking) {
+        const chunkBudgetMs = Math.max(10500, Math.round((sentenceLen * 170) / rate) + 5500);
+        const onWatchdog = () => {
+          if (finished) return;
+          if (!window.speechSynthesis.speaking) {
             doneOnce();
-          } else if (!finished) {
-            // Re-arm once if browser reports speaking is still active
-            speechFallbackTimerRef.current = setTimeout(doneOnce, 8000);
+          } else if (watchdogRearms < 3) {
+            watchdogRearms += 1;
+            speechFallbackTimerRef.current = setTimeout(onWatchdog, 9000);
+          } else {
+            doneOnce();
           }
-        }, chunkBudgetMs);
+        };
+        speechFallbackTimerRef.current = setTimeout(onWatchdog, chunkBudgetMs);
       };
 
       const speakChunkAt = (idx: number) => {
@@ -1044,9 +1611,9 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         if (indianVoice) utter.voice = indianVoice;
         utter.lang = lang;
         utter.rate = rate;
-        // Retain explicit strong reference so Chrome/Safari GC never drops the utterance mid-playback
+        // Retain strong references to current & previous utterances so Chrome/Safari GC never drops playback mid-sentence
         activeUtteranceRef.current = utter;
-        activeUtterancesRef.current = [utter];
+        activeUtterancesRef.current = [...activeUtterancesRef.current.slice(-1), utter];
         armStallWatchdog(sentence.length);
 
         utter.onstart = () => {
@@ -1066,7 +1633,10 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         };
         utter.onend = () => {
           if (!finished) {
-            speakChunkAt(idx + 1);
+            // Brief drain delay prevents the final syllable of each sentence from clipping
+            setTimeout(() => {
+              if (!finished) speakChunkAt(idx + 1);
+            }, 45);
           }
         };
         utter.onerror = (ev) => {
@@ -1153,7 +1723,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     ttsAbortRef.current = controller;
     const ttsTimeout = setTimeout(() => {
       controller.abort();
-    }, 6800);
+    }, 12000);
     const voiceRate = Math.min(1.5, Math.max(0.75, settings.voiceRate || 1.05));
     let playCtx: AudioContext | null = null;
     let pulseTimer: ReturnType<typeof setInterval> | null = null;
@@ -1260,14 +1830,10 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         const reader = resp.body.getReader();
         const decoder = new TextDecoder();
         let sseBuffer = '';
+        let receivedCompleteDone = false;
         const collectedChunks: string[] = [];
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          sseBuffer += decoder.decode(value, { stream: true });
-          const events = sseBuffer.split('\n\n');
-          sseBuffer = events.pop() || '';
+        const handleSseEvents = (events: string[]) => {
           for (const ev of events) {
             const line = ev
               .split('\n')
@@ -1291,15 +1857,35 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               }
               throw new Error(parsed.error);
             }
+            if (parsed.done) {
+              receivedCompleteDone = true;
+            }
             if (parsed.pcm) {
               clearTimeout(ttsTimeout);
               collectedChunks.push(parsed.pcm);
               enqueuePcmBase64(parsed.pcm);
             }
           }
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            // Flush decoder tail & any final SSE event lacking a trailing \n\n so the last syllable never drops
+            sseBuffer += decoder.decode();
+            if (sseBuffer.trim()) {
+              handleSseEvents(sseBuffer.split('\n\n'));
+              sseBuffer = '';
+            }
+            break;
+          }
+          sseBuffer += decoder.decode(value, { stream: true });
+          const events = sseBuffer.split('\n\n');
+          sseBuffer = events.pop() || '';
+          handleSseEvents(events);
         }
 
-        if (collectedChunks.length > 0 && !controller.signal.aborted) {
+        if (receivedCompleteDone && collectedChunks.length > 0 && !controller.signal.aborted) {
           if (ttsPcmCacheRef.current.size >= 25) {
             const oldestKey = ttsPcmCacheRef.current.keys().next().value;
             if (oldestKey) ttsPcmCacheRef.current.delete(oldestKey);
@@ -1470,19 +2056,21 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       cancelStreamSpeechRef.current = cleanupSpeechSession;
     }
 
-    const speakChunkViaCloudPcm = async (chunkText: string): Promise<boolean> => {
-      if (speechCancelled) return false;
+    let usedCloudInSession = false;
+
+    const speakChunkViaCloudPcm = async (chunkText: string): Promise<{ scheduled: boolean; complete: boolean }> => {
+      if (speechCancelled) return { scheduled: false, complete: false };
       const quotaPrefs = loadQuotaPrefs();
       const pressureRatio = getQuotaPressureRatio();
       if (
         quotaPrefs.voiceQuotaMode === 'device_only' ||
         (quotaPrefs.voiceQuotaMode === 'smart' &&
-          (chunkText.length <= 36 || pressureRatio >= 0.85))
+          ((chunkText.length <= 36 && !usedCloudInSession) || pressureRatio >= 0.85))
       ) {
         recordQuotaUsage({ ttsCallsSaved: 1 });
-        return false;
+        return { scheduled: false, complete: false };
       }
-      if (Date.now() < ttsCooldownUntilRef.current) return false;
+      if (Date.now() < ttsCooldownUntilRef.current) return { scheduled: false, complete: false };
 
       const cacheKey = `${settings.voiceName}|${chunkText}`;
       const cachedPcmChunks = ttsPcmCacheRef.current.get(cacheKey);
@@ -1550,18 +2138,24 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       const chunkAbort = new AbortController();
       const onSessionAbort = () => chunkAbort.abort();
       activeTtsAbort.signal.addEventListener('abort', onSessionAbort, { once: true });
-      const chunkTimer = setTimeout(() => chunkAbort.abort(), 10500);
+      let chunkTimer: ReturnType<typeof setTimeout> | null = null;
+      const resetChunkTimer = (ms: number) => {
+        if (chunkTimer) clearTimeout(chunkTimer);
+        chunkTimer = setTimeout(() => chunkAbort.abort(), ms);
+      };
+      resetChunkTimer(20000);
 
       try {
         if (cachedPcmChunks) {
-          clearTimeout(chunkTimer);
+          if (chunkTimer) clearTimeout(chunkTimer);
           await ensureSharedAudioCtx();
           recordQuotaUsage({ ttsCallsSaved: 1, cacheHits: 1 });
           for (const pcmB64 of cachedPcmChunks) {
             if (speechCancelled) break;
             schedulePcm(pcmB64);
           }
-          return scheduledAny;
+          if (scheduledAny) usedCloudInSession = true;
+          return { scheduled: scheduledAny, complete: scheduledAny };
         }
 
         const resp = await fetch('/api/pluto/tts-stream', {
@@ -1577,9 +2171,9 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         });
         if (resp.status === 429) {
           ttsCooldownUntilRef.current = Date.now() + 60_000;
-          return false;
+          return { scheduled: false, complete: false };
         }
-        if (!resp.ok || !resp.body) return false;
+        if (!resp.ok || !resp.body) return { scheduled: false, complete: false };
         recordQuotaUsage({ ttsCalls: 1 });
 
         await ensureSharedAudioCtx();
@@ -1587,14 +2181,10 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         const decoder = new TextDecoder();
         let sseBuffer = '';
         let receivedCompleteDone = false;
+        let receivedIncomplete = false;
         const collectedChunks: string[] = [];
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done || speechCancelled) break;
-          sseBuffer += decoder.decode(value, { stream: true });
-          const events = sseBuffer.split('\n\n');
-          sseBuffer = events.pop() || '';
+        const handleChunkSse = (events: string[]): boolean => {
           for (const ev of events) {
             const line = ev.split('\n').find((l) => l.startsWith('data:'));
             if (!line) continue;
@@ -1603,43 +2193,69 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             const parsed = JSON.parse(payloadStr) as {
               pcm?: string;
               done?: boolean;
+              incomplete?: boolean;
               fallback?: string;
               error?: string;
             };
             if (parsed.fallback === 'browser') {
               ttsCooldownUntilRef.current = Date.now() + 60_000;
-              return scheduledAny;
+              return false;
+            }
+            if (parsed.incomplete) {
+              receivedIncomplete = true;
+              return false;
             }
             if (parsed.error) {
               if (parsed.error.includes('429') || parsed.error.toLowerCase().includes('quota')) {
                 ttsCooldownUntilRef.current = Date.now() + 60_000;
               }
-              return scheduledAny;
+              return false;
             }
             if (parsed.done) {
               receivedCompleteDone = true;
             }
             if (parsed.pcm && sharedCtx && !speechCancelled) {
-              clearTimeout(chunkTimer);
+              // Re-arm idle stall timer on every chunk so long sentences never hang or abort prematurely
+              resetChunkTimer(15000);
               collectedChunks.push(parsed.pcm);
               schedulePcm(parsed.pcm);
+              usedCloudInSession = true;
             }
+          }
+          return true;
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (speechCancelled) break;
+          if (done) {
+            sseBuffer += decoder.decode();
+            if (sseBuffer.trim()) {
+              handleChunkSse(sseBuffer.split('\n\n'));
+              sseBuffer = '';
+            }
+            break;
+          }
+          sseBuffer += decoder.decode(value, { stream: true });
+          const events = sseBuffer.split('\n\n');
+          sseBuffer = events.pop() || '';
+          if (!handleChunkSse(events)) {
+            return { scheduled: scheduledAny, complete: false };
           }
         }
 
-        if (receivedCompleteDone && collectedChunks.length > 0 && !speechCancelled) {
+        if (receivedCompleteDone && !receivedIncomplete && collectedChunks.length > 0 && !speechCancelled) {
           if (ttsPcmCacheRef.current.size >= 25) {
             const oldestKey = ttsPcmCacheRef.current.keys().next().value;
             if (oldestKey) ttsPcmCacheRef.current.delete(oldestKey);
           }
           ttsPcmCacheRef.current.set(cacheKey, collectedChunks);
         }
-        return scheduledAny;
+        return { scheduled: scheduledAny, complete: receivedCompleteDone && !receivedIncomplete };
       } catch {
-        // Avoid re-speaking a chunk from word 1 in browser voice if cloud PCM audio already scheduled for it
-        return scheduledAny;
+        return { scheduled: scheduledAny, complete: false };
       } finally {
-        clearTimeout(chunkTimer);
+        if (chunkTimer) clearTimeout(chunkTimer);
         activeTtsAbort.signal.removeEventListener('abort', onSessionAbort);
       }
     };
@@ -1657,7 +2273,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         if (
           quotaPrefs.voiceQuotaMode === 'device_only' ||
           (quotaPrefs.voiceQuotaMode === 'smart' &&
-            (chunkText.length <= 36 || pressureRatio >= 0.85))
+            ((chunkText.length <= 36 && !usedCloudInSession) || pressureRatio >= 0.85))
         ) {
           recordQuotaUsage({ ttsCallsSaved: 1 });
           return null;
@@ -1673,7 +2289,12 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         const chunkAbort = new AbortController();
         const onSessionAbort = () => chunkAbort.abort();
         activeTtsAbort.signal.addEventListener('abort', onSessionAbort, { once: true });
-        const chunkTimer = setTimeout(() => chunkAbort.abort(), 11500);
+        let chunkTimer: ReturnType<typeof setTimeout> | null = null;
+        const resetChunkTimer = (ms: number) => {
+          if (chunkTimer) clearTimeout(chunkTimer);
+          chunkTimer = setTimeout(() => chunkAbort.abort(), ms);
+        };
+        resetChunkTimer(20000);
         try {
           const resp = await fetch('/api/pluto/tts-stream', {
             method: 'POST',
@@ -1696,13 +2317,10 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           const decoder = new TextDecoder();
           let sseBuffer = '';
           let receivedCompleteDone = false;
+          let receivedIncomplete = false;
           const collected: string[] = [];
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done || speechCancelled) break;
-            sseBuffer += decoder.decode(value, { stream: true });
-            const events = sseBuffer.split('\n\n');
-            sseBuffer = events.pop() || '';
+
+          const handlePrefetchSse = (events: string[]): boolean => {
             for (const ev of events) {
               const line = ev.split('\n').find((l) => l.startsWith('data:'));
               if (!line) continue;
@@ -1711,29 +2329,54 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               const parsed = JSON.parse(payloadStr) as {
                 pcm?: string;
                 done?: boolean;
+                incomplete?: boolean;
                 fallback?: string;
                 error?: string;
               };
               if (parsed.fallback === 'browser') {
                 ttsCooldownUntilRef.current = Date.now() + 60_000;
-                return null;
+                return false;
+              }
+              if (parsed.incomplete) {
+                receivedIncomplete = true;
+                return false;
               }
               if (parsed.error) {
                 if (parsed.error.includes('429') || parsed.error.toLowerCase().includes('quota')) {
                   ttsCooldownUntilRef.current = Date.now() + 60_000;
                 }
-                return null;
+                return false;
               }
               if (parsed.done) {
                 receivedCompleteDone = true;
               }
               if (parsed.pcm) {
-                clearTimeout(chunkTimer);
+                resetChunkTimer(15000);
                 collected.push(parsed.pcm);
               }
             }
+            return true;
+          };
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (speechCancelled) break;
+            if (done) {
+              sseBuffer += decoder.decode();
+              if (sseBuffer.trim()) {
+                handlePrefetchSse(sseBuffer.split('\n\n'));
+                sseBuffer = '';
+              }
+              break;
+            }
+            sseBuffer += decoder.decode(value, { stream: true });
+            const events = sseBuffer.split('\n\n');
+            sseBuffer = events.pop() || '';
+            if (!handlePrefetchSse(events)) {
+              return null;
+            }
           }
-          if (receivedCompleteDone && collected.length > 0 && !speechCancelled) {
+          if (receivedCompleteDone && !receivedIncomplete && collected.length > 0 && !speechCancelled) {
             if (ttsPcmCacheRef.current.size >= 25) {
               const oldestKey = ttsPcmCacheRef.current.keys().next().value;
               if (oldestKey) ttsPcmCacheRef.current.delete(oldestKey);
@@ -1745,7 +2388,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         } catch {
           return null;
         } finally {
-          clearTimeout(chunkTimer);
+          if (chunkTimer) clearTimeout(chunkTimer);
           activeTtsAbort.signal.removeEventListener('abort', onSessionAbort);
         }
       })();
@@ -1828,6 +2471,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                     sharedNextTime = startAt + buf.duration / voiceRate;
                     sharedLastSource = src;
                     usedCloud = true;
+                    usedCloudInSession = true;
                   }
                 }
               } catch {
@@ -1835,7 +2479,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               }
             }
           } else {
-            usedCloud = await speakChunkViaCloudPcm(nextChunk);
+            const cloudRes = await speakChunkViaCloudPcm(nextChunk);
+            usedCloud = cloudRes.scheduled;
           }
 
           if (!usedCloud && !speechCancelled) {
@@ -1851,20 +2496,30 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           }
         }
 
-        // Wait cleanly for ALL scheduled PCM audio to finish + 60ms margin so final syllables never clip
-        if (!speechCancelled && sharedCtx && sharedLastSource && sharedCtx.currentTime < sharedNextTime + 0.02) {
+        // Wait cleanly for ALL scheduled PCM audio + hardware output latency to drain so final syllables NEVER clip
+        if (!speechCancelled && sharedCtx && sharedLastSource && sharedCtx.currentTime < sharedNextTime + 0.06) {
+          const hwLatencyMs = Math.min(
+            500,
+            Math.max(
+              0,
+              (((sharedCtx as AudioContext & { outputLatency?: number }).outputLatency || 0) +
+                (sharedCtx.baseLatency || 0)) *
+                1000
+            )
+          );
+          const drainMarginMs = Math.max(220, Math.round(hwLatencyMs + 180));
           await new Promise<void>((res) => {
-            if (!sharedLastSource || !sharedCtx || sharedCtx.currentTime >= sharedNextTime + 0.02) {
-              res();
+            if (!sharedLastSource || !sharedCtx || sharedCtx.currentTime >= sharedNextTime + 0.06) {
+              setTimeout(res, drainMarginMs);
               return;
             }
             const timer = setTimeout(
               res,
-              Math.max(60, (sharedNextTime - sharedCtx.currentTime) * 1000 + 80)
+              Math.max(drainMarginMs, (sharedNextTime - sharedCtx.currentTime) * 1000 + drainMarginMs + 120)
             );
             sharedLastSource.onended = () => {
               clearTimeout(timer);
-              setTimeout(res, 60);
+              setTimeout(res, drainMarginMs);
             };
           });
         }
@@ -1902,6 +2557,22 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       void runQueueWorker();
     };
 
+    const findSafeSentenceEnd = (text: string, minLen = 8): number => {
+      const abbrevRe = /(?:^|\s)(?:mr|mrs|ms|dr|prof|sr|jr|st|vs|e\.g|i\.e|etc|rs|no|a\.m|p\.m|\d+)\.$/i;
+      const re = /[.!?।](?:\s+|$)/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text)) !== null) {
+        const endIdx = m.index + m[0].length;
+        const candidate = text.slice(0, m.index + 1);
+        if (candidate.trim().length < minLen) continue;
+        // Skip abbreviations, decimals (7.30), and numbered list markers (1.)
+        if (abbrevRe.test(candidate.trim())) continue;
+        if (m[0].startsWith('.') && /\d$/.test(text.slice(Math.max(0, m.index - 1), m.index))) continue;
+        return endIdx;
+      }
+      return -1;
+    };
+
     const flushCompletedSentences = (partial: string) => {
       if (!streamSpeakEnabled || speechCancelled) return;
       // Hold inside unclosed fenced code block
@@ -1911,16 +2582,19 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       if (!unspoken) return;
 
       if (!playbackStarted) {
-        // Speak the opening sentence immediately for snappy time-to-first-audio
-        const sentenceMatch = unspoken.match(/^([\s\S]*?[.!?।])(?:\s+|$)/);
-        if (sentenceMatch && sentenceMatch[1].trim().length >= 8) {
-          spokenCursor += sentenceMatch[0].length;
-          enqueueSpeechChunk(sentenceMatch[1]);
+        // Speak the opening complete sentence immediately (abbreviation-safe)
+        const endIdx = findSafeSentenceEnd(unspoken, 10);
+        if (endIdx > 0) {
+          const sent = unspoken.slice(0, endIdx).trim();
+          if (sent) {
+            spokenCursor += endIdx;
+            enqueueSpeechChunk(sent);
+          }
           return;
         }
         // Only split early clause if opening sentence is very long
-        if (unspoken.length >= 120) {
-          const clauseMatch = unspoken.match(/^([\s\S]{45,}?[,;:])\s+/);
+        if (unspoken.length >= 135) {
+          const clauseMatch = unspoken.match(/^([\s\S]{55,}?[,;:])\s+/);
           if (clauseMatch) {
             spokenCursor += clauseMatch[0].length;
             enqueueSpeechChunk(clauseMatch[1]);
@@ -1932,10 +2606,13 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       // After playback starts, batch remaining sentences generously (up to ~480 chars)
       // and prefetch them while chunk 1 is playing for truly continuous, pause-free speech
       if (unspoken.length >= 480) {
-        const batchMatch = unspoken.match(/^([\s\S]{260,}?[.!?।])(?:\s+|$)/);
-        if (batchMatch) {
-          spokenCursor += batchMatch[0].length;
-          enqueueSpeechChunk(batchMatch[1]);
+        const endIdx = findSafeSentenceEnd(unspoken, 260);
+        if (endIdx > 0) {
+          const batch = unspoken.slice(0, endIdx).trim();
+          if (batch) {
+            spokenCursor += endIdx;
+            enqueueSpeechChunk(batch);
+          }
         }
       }
     };
@@ -1965,10 +2642,16 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       isSubmittingRef.current = false;
       setStreamingReply(null);
       setLiveTranscript('');
-      if (activeSpeakerRef.current?.justLearned) {
+      if (
+        activeSpeakerRef.current?.justLearned ||
+        activeSpeakerRef.current?.enrollmentStage === 'consent_saved' ||
+        activeSpeakerRef.current?.enrollmentStage === 'consent_declined'
+      ) {
         const settled: ActiveSpeakerInfo = {
           ...activeSpeakerRef.current,
           justLearned: false,
+          enrollmentStage: undefined,
+          interruptedContext: undefined,
         };
         activeSpeakerRef.current = settled;
         onSelectActiveSpeaker?.(settled);
@@ -1985,9 +2668,19 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         }
       }
 
+      const curStage = activeSpeakerRef.current?.enrollmentStage;
+      const isVoiceHandoffStage =
+        curStage === 'ask_other_person' ||
+        curStage === 'ask_other_person_name' ||
+        curStage === 'invite_guest_speak' ||
+        curStage === 'ask_consent' ||
+        curStage === 'ask_name' ||
+        curStage === 'confirm_identity';
+
       const continueDialogue =
         (fromVoice && liveDialogueRef.current && !userStoppedCaptureRef.current) ||
-        (hasPendingApprovalAction && !userStoppedCaptureRef.current);
+        (hasPendingApprovalAction && !userStoppedCaptureRef.current) ||
+        (isVoiceHandoffStage && liveDialogueRef.current && !userStoppedCaptureRef.current);
 
       const replyMentionsApproval =
         Boolean(result.reply) &&
@@ -2033,15 +2726,31 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           unspokenRaw = finalText.trim();
         } else if (finalText.trimStart().startsWith(streamedText.trimStart())) {
           unspokenRaw = finalText.trimStart().slice(Math.min(spokenCursor, finalText.trimStart().length)).trim();
-        } else if (streamedText && spokenCursor < streamedText.length) {
-          unspokenRaw = streamedText.slice(spokenCursor).trim();
         } else {
-          // If server sanitized text slightly, check if final sentence wasn't spoken yet
-          const finalTrim = finalText.trim();
-          const lastClause = finalTrim.split(/(?<=[.!?।])\s+/).pop()?.trim() || '';
-          if (lastClause && !bargeInTextRef.current.toLowerCase().includes(lastClause.slice(0, 24).toLowerCase())) {
-            unspokenRaw = lastClause;
+          // If server sanitized/normalized text slightly, compare normalized sentences so the final sentence is NEVER dropped
+          const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+          const spokenNorm = norm(bargeInTextRef.current);
+          const finalSents = finalText
+            .trim()
+            .split(/(?<=[.!?।])\s+/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const missingTail: string[] = [];
+          for (let i = finalSents.length - 1; i >= 0; i--) {
+            const sn = norm(finalSents[i]);
+            if (!sn) continue;
+            if (!spokenNorm.includes(sn.slice(0, Math.min(28, sn.length)))) {
+              missingTail.unshift(finalSents[i]);
+            } else {
+              break;
+            }
           }
+          unspokenRaw =
+            missingTail.length > 0
+              ? missingTail.join(' ')
+              : streamedText && spokenCursor < streamedText.length
+              ? streamedText.slice(spokenCursor).trim()
+              : '';
         }
         const tail = `${unspokenRaw}${approvalSuffix}`.trim();
         if (tail) {
@@ -2349,6 +3058,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           .webkitSpeechRecognition;
 
       let finalFinishTimer: ReturnType<typeof setTimeout> | null = null;
+      let lastRecConfidence = 0;
 
       if (SpeechRec) {
         type RecItem = { transcript: string; confidence?: number };
@@ -2381,6 +3091,9 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               if (i === ev.results.length - 1) {
                 lastFinal = Boolean(r?.isFinal);
                 lastConfidence = r?.[0]?.confidence;
+                if (typeof lastConfidence === 'number' && lastConfidence > 0) {
+                  lastRecConfidence = lastConfidence;
+                }
               }
             }
             const cleaned = full.trim();
@@ -2391,8 +3104,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               );
             const alphaLen = cleaned.replace(/[^\p{L}\p{N}]/gu, '').length;
             const lowConfidenceNoise =
-              typeof lastConfidence === 'number' && lastConfidence > 0 && lastConfidence < 0.36;
-            if (cleaned && alphaLen >= 2 && !isTimestampOrNoise && !lowConfidenceNoise) {
+              typeof lastConfidence === 'number' && lastConfidence > 0 && lastConfidence < 0.5;
+            if (cleaned && alphaLen >= 3 && !isTimestampOrNoise && !lowConfidenceNoise) {
               const explicitStopInRec =
                 isStopVoiceIntent(cleaned) &&
                 (pendingApprovals.length === 0 ||
@@ -2459,73 +3172,131 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
 
         const blob = new Blob(audioChunksRef.current, { type: mimeType });
 
-        // Identify speaker locally from acoustic voiceprint when profiles are enrolled
-        const detectSpeaker = async (): Promise<ActiveSpeakerInfo | undefined> => {
+        // Identify speaker locally from encrypted acoustic voiceprint using configurable thresholds
+        const detectSpeaker = async (spokenTextHint = ''): Promise<ActiveSpeakerInfo | undefined> => {
           const enrolled = voiceProfilesRef.current;
-          if (!enrolled || enrolled.length === 0 || blob.size < 2000) return undefined;
+          // Ignore tiny audio blobs / mouse clicks / unvoiced bumps — NEVER treat them as another human voice!
+          if (!enrolled || enrolled.length === 0 || blob.size < 6000 || !hasSpokenEnergy) {
+            return undefined;
+          }
+          const thresholds = normalizeVoiceThresholds(
+            settings.voiceHighThreshold ?? DEFAULT_VOICE_THRESHOLDS.highThreshold,
+            settings.voiceMediumThreshold ?? DEFAULT_VOICE_THRESHOLDS.mediumThreshold
+          );
           try {
-            const match = await identifySpeakerFromBlob(blob, enrolled);
-            if (!match) return undefined;
+            setCoreState('identifying');
+            setSpokenStatus('Identifying speaker…');
+            const match = await identifySpeakerFromBlob(blob, enrolled, thresholds);
+            if (!match || match.status === 'no_speech') {
+              lastAudioFingerprintRef.current = null;
+              return undefined;
+            }
             lastAudioFingerprintRef.current = match.fingerprint ?? null;
+            const resumeCtx = getFreshInterruptedContext(false);
+
+            // High confidence: recognize confidently and update lastRecognizedAt
             if (match.status === 'matched' && match.profile) {
-              pendingUnknownVoiceRef.current = null;
+              const curStage = enrollmentFlowRef.current.stage;
+              // Keep active handoff/confirmation flows intact so Pankaj can answer "Yes, Priya" or "No"
+              if (curStage === 'awaiting_name') {
+                enrollmentFlowRef.current = { stage: 'idle' };
+              }
+              void onTouchVoiceLastRecognized?.(match.profile.id);
               const info: ActiveSpeakerInfo = {
                 profileId: match.profile.id,
+                speakerId: match.profile.speakerId,
                 name: match.profile.name,
                 relationship: match.profile.relationship,
                 notes: match.profile.notes,
                 isPrimary: match.profile.isPrimary,
                 confidence: match.confidence,
                 isGuest: false,
+                interruptedContext: resumeCtx,
               };
               activeSpeakerRef.current = info;
               onSelectActiveSpeaker?.(info);
               return info;
             }
-            if (match.status === 'uncertain' && match.profile) {
-              const info: ActiveSpeakerInfo = {
-                profileId: match.profile.id,
-                name: match.profile.name,
-                relationship: match.profile.relationship,
-                notes: match.profile.notes,
-                isPrimary: match.profile.isPrimary,
-                confidence: match.confidence,
-                isGuest: false,
-              };
-              activeSpeakerRef.current = info;
-              onSelectActiveSpeaker?.(info);
-              return info;
+
+            // Require a genuinely clean, sustained human speech sample before asking "who is next to you?"
+            const fp = match.fingerprint;
+            const alphaHintLen = spokenTextHint.replace(/[^\p{L}\p{N}]/gu, '').length;
+            const isVerifiedHumanVoice =
+              Boolean(fp && isCleanVoiceSample(fp, 10)) &&
+              blob.size >= 7000 &&
+              (alphaHintLen === 0 || alphaHintLen >= 4);
+            if (!isVerifiedHumanVoice) {
+              return undefined;
             }
-            // Unknown voice: capture their voiceprint so we can remember them as soon as they tell us their name!
-            if (match.fingerprint) {
-              const existingPending = pendingUnknownVoiceRef.current;
-              const samePending =
-                existingPending && Date.now() - existingPending.capturedAt < 120_000;
-              if (!samePending) {
-                pendingUnknownVoiceRef.current = {
-                  fingerprintJson: JSON.stringify(match.fingerprint),
-                  capturedAt: Date.now(),
-                  awaitingName: true,
-                };
-              } else {
-                // Keep waiting for name while enriching captured fingerprint
-                pendingUnknownVoiceRef.current = {
-                  ...existingPending,
-                  awaitingName: true,
-                };
+
+            // Extra guard: if the speaker's median pitch is very close to the primary owner's pitch and clip is brief,
+            // do not interrupt the owner with a false "another voice detected" prompt.
+            const ownerProfile = enrolled.find((p) => p.isPrimary && p.consentStatus !== 'revoked');
+            const ownerFp = ownerProfile ? parseFingerprint(ownerProfile.fingerprintJson) : null;
+            if (ownerFp && fp && ownerFp.pitchHz > 0) {
+              const pitchRatioDiff = Math.abs(Math.log2(fp.pitchHz / ownerFp.pitchHz));
+              if (pitchRatioDiff < 0.14 && fp.voicedFrames < 18) {
+                return undefined;
               }
             }
-            const guestInfo: ActiveSpeakerInfo = {
-              name: 'Guest',
-              relationship: 'guest',
-              notes: '',
-              isPrimary: false,
-              confidence: match.confidence,
-              isGuest: true,
-            };
-            activeSpeakerRef.current = guestInfo;
-            onSelectActiveSpeaker?.(guestInfo);
-            return guestInfo;
+
+            // Different or uncertain human voice detected: ask the PRIMARY USER (Pankaj) if anyone else is with them!
+            const curStage = enrollmentFlowRef.current.stage;
+            const keepCurrentFlow =
+              curStage === 'awaiting_consent' ||
+              curStage === 'awaiting_guest_greeting' ||
+              curStage === 'awaiting_other_person_confirm' ||
+              curStage === 'awaiting_other_person_name';
+
+            const ownerInfo = getPrimaryOwnerInfo();
+            if (!keepCurrentFlow) {
+              enrollmentFlowRef.current = {
+                stage: 'awaiting_other_person_confirm',
+                candidateName:
+                  match.status === 'uncertain' && match.profile && isLikelyValidPersonName(match.profile.name)
+                    ? match.profile.name
+                    : undefined,
+                fingerprintJson:
+                  match.fingerprint && isCleanVoiceSample(match.fingerprint, 8)
+                    ? JSON.stringify(match.fingerprint)
+                    : undefined,
+                capturedAt: Date.now(),
+              };
+              const askOwnerInfo: ActiveSpeakerInfo = {
+                profileId: ownerInfo.profileId,
+                speakerId: ownerInfo.speakerId,
+                name: ownerInfo.name,
+                relationship: 'self',
+                notes: ownerInfo.notes,
+                isPrimary: true,
+                confidence: match.confidence,
+                isGuest: false,
+                pendingCandidateName:
+                  match.status === 'uncertain' && match.profile && isLikelyValidPersonName(match.profile.name)
+                    ? match.profile.name
+                    : undefined,
+                enrollmentStage: 'ask_other_person',
+                interruptedContext: resumeCtx,
+              };
+              activeSpeakerRef.current = askOwnerInfo;
+              onSelectActiveSpeaker?.(askOwnerInfo);
+              setSpokenStatus('Detected another voice — checking with you…');
+              return askOwnerInfo;
+            }
+
+            // Already in an active handoff/enrollment flow — preserve current context cleanly
+            if (curStage === 'awaiting_other_person_confirm' || curStage === 'awaiting_other_person_name') {
+              return activeSpeakerRef.current ?? {
+                profileId: ownerInfo.profileId,
+                speakerId: ownerInfo.speakerId,
+                name: ownerInfo.name,
+                relationship: 'self',
+                notes: ownerInfo.notes,
+                isPrimary: true,
+                isGuest: false,
+              };
+            }
+            return activeSpeakerRef.current ?? undefined;
           } catch {
             return undefined;
           }
@@ -2534,10 +3305,17 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         const instantIsTimestamp =
           /^(?:\[|\()?\s*\d{1,2}:\d{2}(?::\d{2})?\s*(?:\]|\))?[.!?।]*$/.test(instantText);
         const instantAlphaLen = instantText.replace(/[^\p{L}\p{N}]/gu, '').length;
-        if (instantText && instantAlphaLen >= 2 && !instantIsTimestamp) {
-          const detectedSpeaker = await detectSpeaker();
+        const isEchoOfPluto =
+          Date.now() - lastAudioStoppedAtRef.current < 2600 &&
+          Boolean(bargeInTextRef.current) &&
+          isLikelySelfEcho(instantText, bargeInTextRef.current);
+        const isPhantomInstant =
+          isPhantomAudioTranscript(instantText) &&
+          (!hasSpokenEnergy || peakRms < 0.02 || lastRecConfidence < 0.78);
+        if (instantText && instantAlphaLen >= 3 && !instantIsTimestamp && !isEchoOfPluto && !isPhantomInstant) {
+          const detectedSpeaker = await detectSpeaker(instantText);
           // Extract voiceprint even if no profiles exist yet when the speaker introduces themselves
-          if (!lastAudioFingerprintRef.current && blob.size >= 2000 && extractIntroducedSpeaker(instantText, false)) {
+          if (!lastAudioFingerprintRef.current && blob.size >= 6000 && extractIntroducedSpeaker(instantText, false)) {
             try {
               const fpResult = await identifySpeakerFromBlob(blob, []);
               lastAudioFingerprintRef.current = fpResult.fingerprint ?? null;
@@ -2557,13 +3335,23 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           );
           return;
         }
+        if (isEchoOfPluto || isPhantomInstant) {
+          silentRetryCountRef.current = 0;
+          setSpokenStatus(
+            settings.wakeWordEnabled
+              ? 'No speech heard — click Talk to PLUTO or say "Hey PLUTO" anytime.'
+              : 'No speech heard — click Talk to PLUTO or type below.'
+          );
+          setCoreState('idle');
+          return;
+        }
 
-        const requiredPeak = Math.max(10, calibratedFloor * 1.45);
-        const requiredRms = Math.max(0.008, rmsFloor * 1.85);
+        const requiredPeak = Math.max(12, calibratedFloor * 1.65);
+        const requiredRms = Math.max(0.012, rmsFloor * 2.15);
         if (
           !hasSpokenEnergy ||
           (peakVoiceAvg < requiredPeak && peakRms < requiredRms) ||
-          blob.size < 2000
+          blob.size < 4500
         ) {
           silentRetryCountRef.current = 0;
           setSpokenStatus(
@@ -2640,8 +3428,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       let speechStreakStartAt: number | null = null;
       let totalSustainedVoiceMs = 0;
       let lastSoundAt = startedAt;
-      const CALIBRATION_MS = reusedWarm ? 80 : 150;
-      const MIN_SUSTAINED_STREAK_MS = 120;
+      const CALIBRATION_MS = reusedWarm ? 110 : 200;
+      const MIN_SUSTAINED_STREAK_MS = 220;
       const SILENCE_AFTER_SPEECH_MS = 850;
       const MAX_IDLE_LISTEN_MS = 10000;
 
@@ -2651,10 +3439,20 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         analyser.getFloatTimeDomainData(timeDomainBuf);
 
         let sumSq = 0;
+        let peakAmp = 0;
+        let zcrCrossings = 0;
         for (let i = 0; i < timeDomainBuf.length; i++) {
-          sumSq += timeDomainBuf[i] * timeDomainBuf[i];
+          const v = timeDomainBuf[i];
+          const a = Math.abs(v);
+          if (a > peakAmp) peakAmp = a;
+          sumSq += v * v;
+          if (i > 0 && ((timeDomainBuf[i - 1] >= 0 && v < 0) || (timeDomainBuf[i - 1] < 0 && v >= 0))) {
+            zcrCrossings += 1;
+          }
         }
         const rms = Math.sqrt(sumSq / Math.max(1, timeDomainBuf.length));
+        const zcr = zcrCrossings / Math.max(1, timeDomainBuf.length);
+        const crestFactor = rms > 1e-6 ? peakAmp / rms : 99;
 
         let voiceSum = 0;
         for (let i = minVoiceBin; i <= maxVoiceBin; i++) {
@@ -2674,18 +3472,21 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           floorSum += voiceAvg;
           rmsSum += rms;
           floorSamples += 1;
-          calibratedFloor = Math.min(18, Math.max(4, floorSum / floorSamples));
-          rmsFloor = Math.min(0.015, Math.max(0.0025, rmsSum / floorSamples));
+          calibratedFloor = Math.min(20, Math.max(4, floorSum / floorSamples));
+          rmsFloor = Math.min(0.018, Math.max(0.003, rmsSum / floorSamples));
           rafRef.current = requestAnimationFrame(updateMeter);
           return;
         }
 
-        const activeThreshold = Math.max(8, calibratedFloor * 1.4);
-        const rmsThreshold = Math.max(0.007, rmsFloor * 1.75);
-        // Mechanical keystrokes & broadband clicks carry strong 4.2-9kHz energy relative to voice formants
+        const activeThreshold = Math.max(11, calibratedFloor * 1.65);
+        const rmsThreshold = Math.max(0.012, rmsFloor * 2.1);
+        // Reject sharp mouse clicks, desk taps, and mechanical keystrokes via crest factor + ZCR + 4.2-9kHz click band
+        const isImpulsiveClick = crestFactor > 5.8 || zcr > 0.26 || clickAvg > voiceAvg * 0.9;
         const isSpeechLikeFrame =
-          (rms > rmsThreshold && voiceAvg >= clickAvg * 0.85) ||
-          (voiceAvg > activeThreshold && voiceAvg > clickAvg * 1.05);
+          !isImpulsiveClick &&
+          rms > rmsThreshold &&
+          voiceAvg > activeThreshold &&
+          voiceAvg > clickAvg * 1.25;
 
         if (isSpeechLikeFrame) {
           if (speechStreakStartAt === null) {
@@ -2693,7 +3494,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           }
           if (voiceAvg > peakVoiceAvg) peakVoiceAvg = voiceAvg;
           if (rms > peakRms) peakRms = rms;
-          // Reject isolated <130ms keyboard clicks / taps; sustained vocal energy marks real speech
+          // Reject isolated <220ms mouse clicks / taps / coughs; only sustained vocal energy marks real speech
           if (now - speechStreakStartAt >= MIN_SUSTAINED_STREAK_MS) {
             hasSpokenEnergy = true;
           }
@@ -2701,17 +3502,17 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         } else {
           if (speechStreakStartAt !== null) {
             const streakLen = now - speechStreakStartAt;
-            if (streakLen >= 80) {
+            if (streakLen >= 120) {
               totalSustainedVoiceMs += streakLen;
-              if (totalSustainedVoiceMs >= 180) {
+              if (totalSustainedVoiceMs >= 260) {
                 hasSpokenEnergy = true;
               }
             }
             speechStreakStartAt = null;
           }
           // Adapt ambient noise floor steadily without letting it drift out of human speech range
-          calibratedFloor = Math.min(20, Math.max(4, calibratedFloor * 0.94 + voiceAvg * 0.06));
-          rmsFloor = Math.min(0.015, Math.max(0.0025, rmsFloor * 0.94 + rms * 0.06));
+          calibratedFloor = Math.min(22, Math.max(4, calibratedFloor * 0.94 + voiceAvg * 0.06));
+          rmsFloor = Math.min(0.018, Math.max(0.003, rmsFloor * 0.94 + rms * 0.06));
 
           const dynamicSilenceMs = endsWithConnector(liveTranscriptRef.current)
             ? 1300
@@ -3134,24 +3935,29 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         if (!activeWs || activeWs.readyState !== WebSocket.OPEN || !liveWsReadyRef.current) return;
         const input = ev.inputBuffer.getChannelData(0);
         let sumSq = 0;
+        let peakAmp = 0;
         for (let i = 0; i < input.length; i++) {
+          const a = Math.abs(input[i]);
+          if (a > peakAmp) peakAmp = a;
           sumSq += input[i] * input[i];
         }
         const rms = Math.sqrt(sumSq / Math.max(1, input.length));
+        const crestFactor = rms > 1e-6 ? peakAmp / rms : 99;
+        const isSharpClick = crestFactor > 5.8;
         const now = Date.now();
         const isPlutoSpeaking = livePlaySourcesRef.current.length > 0;
         const inEchoTail = !isPlutoSpeaking && now - liveLastAudioEndedAtRef.current < 320;
-        const gateThreshold = Math.max(0.0028, liveNoiseFloor * 1.45);
-        const bargeInThreshold = Math.max(0.036, liveNoiseFloor * 4.5);
+        const gateThreshold = Math.max(0.0045, liveNoiseFloor * 1.8);
+        const bargeInThreshold = Math.max(0.04, liveNoiseFloor * 4.8);
 
         if (isPlutoSpeaking || inEchoTail) {
-          // Suppress laptop speaker echo so PLUTO never interrupts itself mid-sentence; require sustained louder voice for true barge-in
-          if (rms > bargeInThreshold) {
+          // Suppress laptop speaker echo & mouse clicks so PLUTO never interrupts itself mid-sentence
+          if (!isSharpClick && rms > bargeInThreshold) {
             bargeInFrames += 1;
           } else {
             bargeInFrames = 0;
           }
-          const realBargeIn = bargeInFrames >= 2;
+          const realBargeIn = bargeInFrames >= 3;
           if (!realBargeIn) {
             speechBurstActive = false;
             audioEndFlushed = true;
@@ -3174,7 +3980,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           audioEndFlushed = false;
         } else {
           bargeInFrames = 0;
-          if (rms > gateThreshold) {
+          if (!isSharpClick && rms > gateThreshold) {
             // Include 1-frame pre-roll so the first syllable of speech is never clipped
             if (!prevFrameSent && prevFrameCopy && now >= liveGateOpenUntil) {
               const preB64 = downsampleFloat32ToInt16Base64(prevFrameCopy, micCtx.sampleRate, 16000);
@@ -3194,13 +4000,12 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           setAudioLevel(gateOpen ? Math.min(1, Math.max(0.16, rms * 5.2)) : 0.1);
         }
 
-        // Send full speech when active, or lightly damped 0.45x natural room floor when quiet so soft speech isn't crushed
+        // Send full speech when active, or true digital silence when the gate is closed so room hum/TV bleed
+        // never triggers phantom "Thank you" / filler hallucinations inside Gemini Live
         let frameToSend: Float32Array = input;
         if (!gateOpen) {
           const len = Math.min(input.length, attenuatedFrame.length);
-          for (let i = 0; i < len; i++) {
-            attenuatedFrame[i] = input[i] * 0.45;
-          }
+          attenuatedFrame.fill(0, 0, len);
           frameToSend = len === attenuatedFrame.length ? attenuatedFrame : attenuatedFrame.subarray(0, len);
         }
         const b64 = downsampleFloat32ToInt16Base64(frameToSend, micCtx.sampleRate, 16000);
@@ -3412,8 +4217,13 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             setCoreState('listening');
             setSpokenStatus('Listening…');
           } else if (msg.type === 'inputTranscript' && msg.text) {
+            const nextCombined = `${liveInputTranscriptRef.current} ${msg.text}`.trim();
+            if (isPhantomAudioTranscript(nextCombined) && livePlaySourcesRef.current.length === 0) {
+              // Ignore silent-room phantom captions like "Thank you" / "Thanks for watching"
+              return;
+            }
             liveOutputTranscriptRef.current = '';
-            liveInputTranscriptRef.current = `${liveInputTranscriptRef.current} ${msg.text}`.trim();
+            liveInputTranscriptRef.current = nextCombined;
             setLiveTranscript(liveInputTranscriptRef.current);
             if (liveStopTimerRef.current) {
               clearTimeout(liveStopTimerRef.current);
@@ -4042,14 +4852,23 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
   const statusHeadline =
     coreState === 'listening' && liveTranscript
       ? `“${liveTranscript}”`
-      : spokenStatus && (coreState === 'speaking' || coreState === 'listening' || liveStreamStatus !== 'off')
+      : spokenStatus &&
+        (coreState === 'speaking' ||
+          coreState === 'listening' ||
+          coreState === 'identifying' ||
+          coreState === 'interrupted' ||
+          liveStreamStatus !== 'off')
       ? spokenStatus
       : coreState === 'listening'
       ? 'Listening… speak naturally in Hinglish or English.'
+      : coreState === 'identifying'
+      ? 'Identifying speaker voice…'
+      : coreState === 'interrupted'
+      ? 'Interrupted — listening to the new speaker…'
       : coreState === 'thinking'
       ? 'Processing…'
       : coreState === 'speaking'
-      ? 'Speaking — say “Stop” or speak anytime to interrupt.'
+      ? 'Speaking — say “Pluto” or “Stop” anytime to interrupt.'
       : wakeWordActive
       ? 'Say "Hey PLUTO", click Live Screen to share & talk, or type below.'
       : 'Type a command below, talk to PLUTO, or click Live Screen — zero setup needed.';
@@ -4332,8 +5151,17 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                     <Users className="w-3 h-3" />
                     <span>
                       {activeSpeaker
-                        ? activeSpeaker.isGuest
-                          ? 'Voice ID: Guest — tap to enroll'
+                        ? activeSpeaker.enrollmentStage === 'ask_other_person'
+                          ? 'Checking: Anyone else with you?'
+                          : activeSpeaker.enrollmentStage === 'ask_other_person_name'
+                          ? 'Asking who wants to talk…'
+                          : activeSpeaker.enrollmentStage === 'invite_guest_speak'
+                          ? `Listening for ${activeSpeaker.name}…`
+                          : activeSpeaker.enrollmentStage === 'confirm_identity' &&
+                            activeSpeaker.pendingCandidateName
+                          ? `Confirming: Is that ${activeSpeaker.pendingCandidateName}?`
+                          : activeSpeaker.isGuest
+                          ? 'Speaker: Unknown guest — tap to manage'
                           : `Speaking with: ${activeSpeaker.name} (${formatRelationshipLabel(activeSpeaker.relationship)})${
                               activeSpeaker.confidence
                                 ? ` · ${Math.round(activeSpeaker.confidence * 100)}%`
@@ -4360,7 +5188,11 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                         Live Screen Sharing Active
                       </p>
                       <p className="text-[11px] text-[#91A5BE] truncate">
-                        PLUTO can see your screen and talk live as you work.
+                        {desktopAgent.activeOverlay &&
+                        (!desktopAgent.activeOverlay.expiresAt ||
+                          desktopAgent.activeOverlay.expiresAt > Date.now())
+                          ? `Highlighting: ${desktopAgent.activeOverlay.label || 'Selected region'} (${desktopAgent.activeOverlay.x}, ${desktopAgent.activeOverlay.y})`
+                          : 'PLUTO can see your screen and highlight buttons live.'}
                       </p>
                     </div>
                   </div>

@@ -49,16 +49,24 @@ function extractEmailAddress(text: string): string | null {
   return match && match[1] ? match[1].trim() : null;
 }
 
+const GUI_CONTROL_PATTERN =
+  /\b(gui_click|gui_move|gui_type|gui_hotkey|gui_scroll|double[- ]?click|right[- ]?click|left[- ]?click|click\s+(?:at|on|the|button)|move\s+(?:the\s+)?(?:mouse|cursor)|press\s+(?:hotkey|shortcut|key|cmd|ctrl|alt|enter|escape)|type\s+(?:text|into|"|')|scroll\s+(?:up|down|left|right|by))\b/i;
+
+export function isGuiControlCommand(appName: string, command: string): boolean {
+  const combined = `${appName} ${command}`.trim();
+  return GUI_CONTROL_PATTERN.test(combined);
+}
+
 /**
  * Basic non-destructive browser, web-search, and mobile 1-tap communication/navigation actions
- * do not require manual approval.
+ * do not require manual approval. GUI mouse/keyboard control actions ALWAYS require approval.
  */
 export function isBasicSafeCommand(appName: string, command: string): boolean {
   const app = appName.trim();
   const cmd = command.trim();
   const combined = `${app} ${cmd}`.trim();
   if (!combined) return false;
-  if (SENSITIVE_OR_SYSTEM_PATTERN.test(combined)) {
+  if (SENSITIVE_OR_SYSTEM_PATTERN.test(combined) || GUI_CONTROL_PATTERN.test(combined)) {
     return false;
   }
   if (SAFE_BROWSER_APP_PATTERN.test(app)) {
@@ -68,6 +76,45 @@ export function isBasicSafeCommand(appName: string, command: string): boolean {
     return true;
   }
   return false;
+}
+
+export interface ParsedGuiTaskPayload {
+  actionKind: 'gui_move' | 'gui_click' | 'gui_type' | 'gui_hotkey' | 'gui_scroll';
+  gui: {
+    x?: number;
+    y?: number;
+    button?: 'left' | 'right' | 'middle';
+    doubleClick?: boolean;
+    text?: string;
+    keys?: string[];
+    deltaX?: number;
+    deltaY?: number;
+  };
+}
+
+export function encodeGuiTaskPayload(payload: ParsedGuiTaskPayload): string {
+  return `[PLUTO_GUI]${JSON.stringify(payload)}`;
+}
+
+export function parseGuiTaskPayload(raw?: string | null): ParsedGuiTaskPayload | null {
+  if (!raw || !raw.startsWith('[PLUTO_GUI]')) return null;
+  try {
+    const parsed = JSON.parse(raw.slice('[PLUTO_GUI]'.length)) as Partial<ParsedGuiTaskPayload>;
+    if (
+      parsed &&
+      typeof parsed.actionKind === 'string' &&
+      ['gui_move', 'gui_click', 'gui_type', 'gui_hotkey', 'gui_scroll'].includes(
+        parsed.actionKind
+      ) &&
+      parsed.gui &&
+      typeof parsed.gui === 'object'
+    ) {
+      return parsed as ParsedGuiTaskPayload;
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 /**

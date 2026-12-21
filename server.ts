@@ -409,6 +409,52 @@ const jarvisFunctionDeclarations: FunctionDeclaration[] = [
       required: ['decision'],
     },
   },
+  {
+    name: 'desktop_gui_action',
+    description:
+      'Request an approval-gated mouse or keyboard action on the paired local desktop (gui_click, gui_move, gui_type, gui_hotkey, gui_scroll). ALWAYS requires explicit user approval before executing and can be halted instantly via Esc×2 or moving the mouse.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description: 'One of: gui_click, gui_move, gui_type, gui_hotkey, gui_scroll.',
+        },
+        x: { type: Type.NUMBER, description: 'Screen X coordinate in pixels (for gui_click / gui_move).' },
+        y: { type: Type.NUMBER, description: 'Screen Y coordinate in pixels (for gui_click / gui_move).' },
+        button: { type: Type.STRING, description: 'left, right, or middle (for gui_click).' },
+        doubleClick: { type: Type.BOOLEAN, description: 'Whether to double-click.' },
+        text: { type: Type.STRING, description: 'Text to type (for gui_type, max 500 chars).' },
+        keys: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: 'Allowlisted hotkey tokens e.g. ["cmd", "k"] or ["ctrl", "c"].',
+        },
+        deltaX: { type: Type.NUMBER, description: 'Horizontal scroll delta (for gui_scroll).' },
+        deltaY: { type: Type.NUMBER, description: 'Vertical scroll delta (for gui_scroll).' },
+        reason: { type: Type.STRING, description: 'Short explanation shown in the approval prompt.' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'highlight_screen_region',
+    description:
+      'Draw a safe, click-through on-screen highlight box and label pointing to a specific button or UI region while explaining something to the user. Visual-only; does not click or modify anything.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        x: { type: Type.NUMBER, description: 'Left X pixel coordinate.' },
+        y: { type: Type.NUMBER, description: 'Top Y pixel coordinate.' },
+        width: { type: Type.NUMBER, description: 'Width in pixels (default 180).' },
+        height: { type: Type.NUMBER, description: 'Height in pixels (default 56).' },
+        label: { type: Type.STRING, description: 'Short label shown above the highlight.' },
+        color: { type: Type.STRING, description: 'Hex color like #00D9FF or #F59E0B.' },
+        durationMs: { type: Type.NUMBER, description: 'How long to show (500-15000 ms).' },
+      },
+      required: ['x', 'y', 'label'],
+    },
+  },
 ];
 
 interface ChatHistoryItem {
@@ -474,11 +520,18 @@ interface TurnSignals {
 }
 
 const STOPWORDS = new Set([
-  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'have', 'what', 'when', 'where',
-  'which', 'who', 'will', 'your', 'you', 'are', 'was', 'were', 'can', 'could', 'would',
-  'should', 'about', 'into', 'just', 'like', 'some', 'more', 'very', 'also', 'too', 'make',
-  'mera', 'meri', 'mere', 'kya', 'hai', 'hain', 'karo', 'karna', 'kardo', 'batao', 'please',
-  'pluto', 'jarvis', 'hey', 'suno',
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'have', 'has', 'had', 'what', 'when', 'where',
+  'which', 'who', 'why', 'how', 'will', 'your', 'you', 'are', 'was', 'were', 'can', 'could', 'would',
+  'should', 'about', 'into', 'just', 'like', 'some', 'more', 'very', 'also', 'too', 'make', 'tell',
+  'give', 'help', 'good', 'best', 'want', 'need', 'know', 'thing', 'things', 'something', 'anything',
+  'please', 'pluto', 'jarvis', 'hey', 'suno', 'hello', 'hi', 'okay', 'ok', 'yes', 'yeah', 'sure',
+  'mera', 'meri', 'mere', 'mujhe', 'mujhse', 'aap', 'aapka', 'aapki', 'aapke', 'tum', 'tumhara',
+  'kya', 'kaun', 'kaise', 'kahan', 'kab', 'kyun', 'kyu', 'hai', 'hain', 'hoon', 'hun', 'tha', 'thi',
+  'the', 'hoga', 'hogi', 'kar', 'karo', 'karna', 'kardo', 'karke', 'bata', 'batao', 'bataiye', 'bolo',
+  'aaj', 'kal', 'abhi', 'phir', 'fir', 'bas', 'sirf', 'bhi', 'toh', 'aur', 'par', 'mein', 'nahi',
+  'nahin', 'haan', 'han', 'accha', 'achha', 'acha', 'bahut', 'bohot', 'thoda', 'thodi', 'bhai', 'yaar',
+  'wala', 'wali', 'wale', 'uska', 'uski', 'uske', 'iska', 'iski', 'iske', 'yeh', 'woh', 'matlab',
+  'hindi', 'english', 'hinglish', 'option', 'options',
 ]);
 
 function detectTurnSignals(
@@ -613,7 +666,7 @@ function detectTurnSignals(
     );
 
   const needsComputerTool =
-    /\b(open|launch|start|close|run|execute|command|terminal|shell|script|app|application|desktop|laptop|mobile|phone|call|dial|ring|sms|text|whatsapp|email|mail|directions|navigate|route|maps|nearest|near\s+me|shortcut|vscode|vs code|chrome|browser|spotify|docker|file|folder|diagnostics|organize|khol|chalao|band kar|bulao|milao|bhejo|rasta)\b/i.test(
+    /\b(open|launch|start|close|run|execute|command|terminal|shell|script|app|application|desktop|laptop|mobile|phone|call|dial|ring|sms|text|whatsapp|email|mail|directions|navigate|route|maps|nearest|near\s+me|shortcut|vscode|vs code|chrome|browser|spotify|docker|file|folder|diagnostics|organize|click|double[- ]click|right[- ]click|cursor|mouse|keyboard|hotkey|keystroke|scroll|type|press|coordinates?|highlight|overlay|annotate|annotation|point\s+to|point\s+out|screen|button|region|khol|chalao|band kar|bulao|milao|bhejo|rasta)\b/i.test(
       recentCombined
     );
 
@@ -669,46 +722,211 @@ function extractContentTokens(text: string): string[] {
   );
 }
 
-const ANAPHORIC_FOLLOWUP_RE =
-  /\b(it|that|this|those|these|them|same|more|else|again|continue|next|previous|earlier|above|iska|uska|inki|unki|yeh|ye|woh|wo|aur|phir|dobara|baki|detail|details|explain\s+more|tell\s+me\s+more|what\s+about\s+(?:it|that|this|them|price|cost|time|timing))\b/i;
+const EXPLICIT_TOPIC_PIVOT_RE =
+  /\b(by\s+the\s+way|btw|anyway|forget\s+that|never\s*mind|leave\s+that|moving\s+on|change\s+(?:the\s+)?topic|different\s+(?:topic|question|thing)|new\s+(?:topic|question)|another\s+(?:topic|question|thing)|chhodo\s+(?:woh|wo|use|ye|yeh)|(?:woh|wo|ye|yeh)\s+chhodo|chhod\s+do|alag\s+(?:baat|sawaal|topic)|ek\s+(?:aur|alag)\s+(?:baat|sawaal)|achha\s+ek\s+baat\s+bata|waise\s+ek\s+baat|baat\s+badal)\b/i;
 
-function detectTopicShift(
+const ANAPHORIC_FOLLOWUP_RE =
+  /\b(it|its|that|this|those|these|them|they|same|more|else|again|continue|next|previous|earlier|above|below|iska|iski|iske|isme|ispe|isse|uska|uski|uske|usme|uspe|usse|inki|unki|yeh|ye|woh|wo|wahi|aur|phir|dobara|baki|dusra|doosra|koi\s+aur|kaunsa|kaunsi|kaunse|konsa|konsi|konse|inmein\s+se|inme\s+se|dono\s+mein\s+se|dono\s+me\s+se|which\s+one|which\s+is\s+better|which\s+should|best\s+one|detail|details|explain\s+more|tell\s+me\s+more|go\s+on|keep\s+going|what\s+else|why\s+so|how\s+so|what\s+if|instead|shorter|simpler|short\s+mein|simple\s+mein|detail\s+mein|summarize|summary|translate|hinglish\s+mein|hindi\s+mein|english\s+mein|example|examples|step\s*\d+|first\s+one|second\s+one|last\s+one|cheaper|sasta|faster|better|compare|comparison|difference|pros|cons|alternative|alternatives)\b/i;
+
+const IMPLICIT_ATTRIBUTE_FOLLOWUP_RE =
+  /^\s*(?:and\s+|aur\s+|what\s+about\s+|how\s+about\s+|how\s+is\s+|how\s+much\s+|how\s+long\s+|iska\s+|uska\s+|total\s+|average\s+|approx\s+|kitna\s+|kitne\s+|kitni\s+)?(?:price|cost|rate|budget|kharcha|fees?|salary|fare|rent|price\s+range|kitna|kitne|kitni|battery(?:\s+life|\s+backup)?|camera(?:\s+quality)?|display|screen|sound|audio|speaker|ram|storage|processor|chip|performance|gaming|heating|build(?:\s+quality)?|design|mileage|range|speed|size|weight|colou?r|timing|timings|time|hours?|open|duration|distance|location|address|venue|route|weather|mausam|menu|recipe|ingredients?|calories|protein|reviews?|rating|specs?|features?|warranty|availability|stock|delivery|booking|steps?|tips?|benefit|benefits|side\s+effects?|risk|risks?|deadline|status|meaning|matlab|fix|error|why|kyun|how|kaise|when|kab|where|kahan|who|kaun|best\s+one|which\s+one|kaunsa|kaunsi)(?:\s+(?:kya|hai|hain|hoga|hogi|honge|kaisa|kaisi|kaise|lagega|lagegi|lagenge|aayega|aayegi|padega|padegi|milega|milegi|chalta|chalti|deti|deta|rahega|rahegi|batao|bataiye|tell|please|in\s+india|india\s+mein|here|ka|ki|ke|lag|raha|rahi|rahe|jaise|tak|mein|me|kitna|kitni|kitne))*\s*[?？!.]*\s*$/i;
+
+interface TurnTopicAnalysis {
+  relation: 'new_conversation' | 'explicit_pivot' | 'topic_shift' | 'follow_up' | 'same_topic';
+  topicShifted: boolean;
+  activeTopic: string;
+  domain: string;
+  intentHint: string;
+}
+
+function classifyTopicDomain(text: string): string {
+  const lower = text.toLowerCase();
+  if (/\b(flight|train|pnr|hotel|trip|travel|tour|jaipur|goa|delhi|mumbai|bangalore|ticket|visa|itinerary|route|directions|maps|metro|cab|uber|ola|airport)\b/.test(lower)) {
+    return 'travel';
+  }
+  if (/\b(code|bug|debug|error|api|react|typescript|javascript|python|node|server|deploy|cloudflare|firebase|firestore|database|sql|git|github|css|html|app|build|compile|docker|terminal)\b/.test(lower)) {
+    return 'coding_tech';
+  }
+  if (/\b(price|cost|buy|purchase|compare|macbook|iphone|laptop|phone|tablet|watch|camera|headphone|earbuds|tv|spec|specs|review|amazon|flipkart|discount|deal|sasta|budget)\b/.test(lower)) {
+    return 'shopping_comparison';
+  }
+  if (/\b(gym|workout|exercise|diet|protein|weight|muscle|calories|run|running|walk|yoga|sleep|health|doctor|medicine|pain|fever|headache|tired|nap|fitness)\b/.test(lower)) {
+    return 'health_fitness';
+  }
+  if (/\b(recipe|cook|cooking|pasta|paneer|dal|roti|chai|coffee|breakfast|lunch|dinner|snack|food|pizza|burger|restaurant|cafe|ingredients|khana)\b/.test(lower)) {
+    return 'cooking_food';
+  }
+  if (/\b(bill|electricity|tax|gst|emi|loan|bank|upi|salary|invest|stock|mutual\s+fund|sip|crypto|expense|budget|money|payment|insurance|paise)\b/.test(lower)) {
+    return 'finance_bills';
+  }
+  if (/\b(light|lights|fan|ac|thermostat|lamp|lock|door|camera|speaker|scene|smart\s+home)\b/.test(lower)) {
+    return 'smart_home';
+  }
+  if (/\b(timer|alarm|reminder|task|todo|schedule|calendar|meeting|appointment|deadline)\b/.test(lower)) {
+    return 'schedule_tasks';
+  }
+  if (/\b(whatsapp|call|dial|sms|email|mail|shortcut|open\s+app|launch|click|highlight|overlay|screenshot|screen)\b/.test(lower)) {
+    return 'device_control';
+  }
+  if (/\b(write|draft|essay|letter|mail\s+likh|story|poem|caption|bio|resume|cv|translate|summarize|summary|explain|meaning|matlab|learn)\b/.test(lower)) {
+    return 'learning_writing';
+  }
+  return 'general';
+}
+
+function inferIntentHint(message: string, relation: TurnTopicAnalysis['relation']): string {
+  const lower = message.trim().toLowerCase();
+  if (/\b(compare|difference|vs\.?|better|fark)\b/.test(lower)) return 'User wants a clear side-by-side comparison and a recommendation.';
+  if (/\b(short|shorter|brief|quick|tldr|tl;dr|short\s+mein|seedha)\b/.test(lower)) return 'User wants a very concise, straight-to-the-point answer.';
+  if (/\b(simple|simply|eli5|easy|samjha|simple\s+mein|asaan)\b/.test(lower)) return 'User wants a jargon-free simple explanation with an everyday example.';
+  if (/\b(step\s+by\s+step|steps|how\s+to|kaise\s+kar(?:e|ein|un|na)?)\b/.test(lower)) return 'User wants actionable numbered/ordered steps.';
+  if (/\b(pros\s+and\s+cons|pros|cons|fayde|nuksan)\b/.test(lower)) return 'User wants balanced pros and cons with a practical takeaway.';
+  if (/\b(price|cost|kitna|kitne|rate|budget)\b/.test(lower)) return 'User is asking about price/cost/budget for the current subject.';
+  if (/\b(fix|debug|solve|error|not\s+working|nahi\s+chal)\b/.test(lower)) return 'User wants root-cause debugging and a direct fix.';
+  if (/\b(translate|hindi\s+mein|english\s+mein|hinglish\s+mein)\b/.test(lower)) return 'User wants the previous or given content converted into the requested language.';
+  if (relation === 'follow_up') return 'Implicit follow-up: answer strictly in the context of the active topic without asking "what do you mean?".';
+  return '';
+}
+
+function extractActiveTopicLabel(history: ChatHistoryItem[]): string {
+  const userTurns = history.filter((h) => h.role !== 'assistant' && h.content?.trim());
+  if (userTurns.length === 0) return '';
+  // Prefer the most recent substantive user message (not a tiny 1-2 word follow-up like "price?" or "yes")
+  for (let i = userTurns.length - 1; i >= Math.max(0, userTurns.length - 4); i--) {
+    const raw = (userTurns[i].content || '').trim();
+    const cleaned = raw
+      .replace(/\[HEARD:\s*[^\]]*\]/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const tokens = extractContentTokens(cleaned);
+    if (tokens.length >= 2 || (cleaned.length >= 16 && tokens.length >= 1)) {
+      return cleaned.slice(0, 120);
+    }
+  }
+  return (userTurns[userTurns.length - 1].content || '').trim().slice(0, 100);
+}
+
+function analyzeTurnTopic(
   message: string,
   history: ChatHistoryItem[],
   isFollowUpOrIncomplete: boolean
-): boolean {
+): TurnTopicAnalysis {
   const cleanHistory = history.filter((h) => h?.content?.trim());
-  if (cleanHistory.length === 0) return false;
-
   const trimmed = message.trim();
-  if (!trimmed) return false;
+  const baseDomain = classifyTopicDomain(trimmed);
 
-  // Short replies or explicit references to prior turns stay on the current topic
-  if (isFollowUpOrIncomplete || ANAPHORIC_FOLLOWUP_RE.test(trimmed)) {
-    return false;
+  if (cleanHistory.length === 0 || !trimmed) {
+    return {
+      relation: 'new_conversation',
+      topicShifted: false,
+      activeTopic: '',
+      domain: baseDomain,
+      intentHint: inferIntentHint(trimmed, 'new_conversation'),
+    };
   }
 
-  const wordCount = trimmed.split(/\s+/).length;
-  if (wordCount <= 2) return false;
-
-  const msgTokens = extractContentTokens(trimmed);
-  if (msgTokens.length === 0) return false;
-
+  const activeTopic = extractActiveTopicLabel(cleanHistory);
   const recentText = cleanHistory
     .slice(-4)
     .map((h) => h.content || '')
     .join(' ');
-  const recentSet = new Set(extractContentTokens(recentText));
-  if (recentSet.size === 0) return false;
+  const recentDomain = classifyTopicDomain(recentText);
 
+  // 1. Explicit user pivot always resets the thread cleanly (even if a stray word overlaps)
+  if (EXPLICIT_TOPIC_PIVOT_RE.test(trimmed)) {
+    return {
+      relation: 'explicit_pivot',
+      topicShifted: true,
+      activeTopic: '',
+      domain: baseDomain,
+      intentHint: inferIntentHint(trimmed, 'explicit_pivot'),
+    };
+  }
+
+  // 2. Strong implicit/anaphoric follow-ups (e.g., "price?", "battery life?", "simple mein batao", "aur options?")
+  const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
+  if (
+    IMPLICIT_ATTRIBUTE_FOLLOWUP_RE.test(trimmed) ||
+    ANAPHORIC_FOLLOWUP_RE.test(trimmed) ||
+    wordCount <= 2
+  ) {
+    return {
+      relation: 'follow_up',
+      topicShifted: false,
+      activeTopic,
+      domain: baseDomain !== 'general' ? baseDomain : recentDomain,
+      intentHint: inferIntentHint(trimmed, 'follow_up'),
+    };
+  }
+
+  // 3. Domain + keyword overlap check
+  const msgTokens = extractContentTokens(trimmed);
+  if (msgTokens.length === 0) {
+    return {
+      relation: isFollowUpOrIncomplete ? 'follow_up' : 'same_topic',
+      topicShifted: false,
+      activeTopic,
+      domain: recentDomain,
+      intentHint: inferIntentHint(trimmed, 'follow_up'),
+    };
+  }
+
+  const recentSet = new Set(extractContentTokens(recentText));
   let overlap = 0;
   for (const tok of msgTokens) {
     if (recentSet.has(tok)) overlap += 1;
   }
   const overlapRatio = overlap / msgTokens.length;
 
-  // Clear shift when almost no meaningful keywords overlap with the recent thread
-  return overlap === 0 || (msgTokens.length >= 3 && overlapRatio < 0.25);
+  // Same concrete domain (e.g., both about shopping/MacBook or coding/React) keeps thread even on low exact word overlap
+  const sameSpecificDomain = baseDomain !== 'general' && baseDomain === recentDomain;
+  if (overlap >= 1 && (overlapRatio >= 0.25 || sameSpecificDomain || isFollowUpOrIncomplete)) {
+    return {
+      relation: 'same_topic',
+      topicShifted: false,
+      activeTopic,
+      domain: baseDomain !== 'general' ? baseDomain : recentDomain,
+      intentHint: inferIntentHint(trimmed, 'same_topic'),
+    };
+  }
+
+  if (sameSpecificDomain && wordCount <= 7 && recentSet.size > 0) {
+    return {
+      relation: 'follow_up',
+      topicShifted: false,
+      activeTopic,
+      domain: baseDomain,
+      intentHint: inferIntentHint(trimmed, 'follow_up'),
+    };
+  }
+
+  // Clear shift to an unrelated topic
+  if (baseDomain !== 'general' && recentDomain !== 'general' && baseDomain !== recentDomain) {
+    return {
+      relation: 'topic_shift',
+      topicShifted: true,
+      activeTopic: '',
+      domain: baseDomain,
+      intentHint: inferIntentHint(trimmed, 'topic_shift'),
+    };
+  }
+
+  const shifted = overlap === 0 || (msgTokens.length >= 3 && overlapRatio < 0.25);
+  return {
+    relation: shifted ? 'topic_shift' : 'same_topic',
+    topicShifted: shifted,
+    activeTopic: shifted ? '' : activeTopic,
+    domain: shifted ? baseDomain : baseDomain !== 'general' ? baseDomain : recentDomain,
+    intentHint: inferIntentHint(trimmed, shifted ? 'topic_shift' : 'same_topic'),
+  };
+}
+
+function detectTopicShift(
+  message: string,
+  history: ChatHistoryItem[],
+  isFollowUpOrIncomplete: boolean
+): boolean {
+  return analyzeTurnTopic(message, history, isFollowUpOrIncomplete).topicShifted;
 }
 
 function selectRelevantMemories(
@@ -995,9 +1213,23 @@ function selectToolsForTurn(
   memoryEnabled: boolean,
   hasInlineAudio: boolean,
   hasPendingApprovals = false,
-  hasSmartDevices = false
+  hasSmartDevices = false,
+  enrollmentStage?: string
 ): { declarations: FunctionDeclaration[]; savedTokensEstimate: number } {
   const neededNames = new Set<string>();
+  const isVoiceHandoffStage = Boolean(
+    enrollmentStage &&
+      [
+        'ask_other_person',
+        'ask_other_person_name',
+        'invite_guest_speak',
+        'ask_name',
+        'ask_consent',
+        'consent_saved',
+        'consent_declined',
+        'confirm_identity',
+      ].includes(enrollmentStage)
+  );
 
   if (signals.needsSmartHomeTool || (hasInlineAudio && hasSmartDevices)) {
     neededNames.add('control_smart_device');
@@ -1014,11 +1246,17 @@ function selectToolsForTurn(
   }
   if (signals.needsComputerTool || hasInlineAudio) {
     neededNames.add('dispatch_computer_command');
+    neededNames.add('desktop_gui_action');
+    neededNames.add('highlight_screen_region');
   }
   if (hasPendingApprovals) {
     neededNames.add('approve_pending_command');
   }
-  if (memoryEnabled && (signals.needsMemoryTool || (hasInlineAudio && signals.explicitRememberRequest))) {
+  if (
+    memoryEnabled &&
+    !isVoiceHandoffStage &&
+    (signals.needsMemoryTool || (hasInlineAudio && signals.explicitRememberRequest))
+  ) {
     neededNames.add('save_memory');
     if (signals.explicitRememberRequest) {
       neededNames.add('update_memory');
@@ -1064,6 +1302,7 @@ function buildJarvisContext(body: Record<string, unknown>) {
   const rawSpeaker =
     body.speakerProfile && typeof body.speakerProfile === 'object'
       ? (body.speakerProfile as {
+          speakerId?: string;
           name?: string;
           relationship?: string;
           notes?: string;
@@ -1071,11 +1310,80 @@ function buildJarvisContext(body: Record<string, unknown>) {
           confidence?: number | null;
           isGuest?: boolean;
           justLearned?: boolean;
+          pendingCandidateName?: string;
+          enrollmentStage?:
+            | 'ask_other_person'
+            | 'ask_other_person_name'
+            | 'invite_guest_speak'
+            | 'ask_name'
+            | 'ask_consent'
+            | 'consent_saved'
+            | 'consent_declined'
+            | 'confirm_identity';
+          interruptedContext?: {
+            speakerName?: string;
+            topicSummary?: string;
+            pausedText?: string;
+          };
         })
       : null;
 
-  // Detect explicit self-introduction inside the current message so even when no voice profile is enrolled
-  // (or voice matching guessed wrong), PLUTO immediately addresses the speaker by THEIR name, never operatorName.
+  const NON_NAME_WORDS_SERVER = new Set([
+    'hi', 'hello', 'hey', 'namaste', 'good', 'fine', 'busy', 'ready', 'here', 'there', 'sorry',
+    'asking', 'calling', 'trying', 'looking', 'going', 'coming', 'talking', 'speaking', 'not',
+    'just', 'also', 'very', 'happy', 'sad', 'tired', 'hungry', 'bored', 'ok', 'okay', 'the', 'and',
+    'main', 'mein', 'mai', 'hoon', 'hun', 'hu', 'hai', 'hain', 'he', 'ho', 'kya', 'kaise', 'kaun',
+    'bol', 'bolo', 'raha', 'rahi', 'rahe', 'mera', 'meri', 'mere', 'mujhe', 'apna', 'apni', 'hum',
+    'chahta', 'chahti', 'chahte', 'chahiye', 'chah', 'le', 'lo', 'lena', 'lene', 'liya', 'liye',
+    'de', 'do', 'dena', 'dene', 'diya', 'ja', 'jao', 'jana', 'jaana', 'gaya', 'gayi', 'gaye',
+    'aa', 'aao', 'aana', 'aaya', 'aayi', 'kar', 'karo', 'karna', 'karne', 'kiya', 'karta', 'karti',
+    'sun', 'suno', 'dekh', 'dekho', 'bata', 'batao', 'kha', 'khana', 'pi', 'peena', 'so', 'sona',
+    'baat', 'kaam', 'ghar', 'office', 'chai', 'paani', 'pani', 'yeh', 'ye', 'woh', 'wo', 'kuch',
+    'abhi', 'aaj', 'kal', 'parso', 'phir', 'fir', 'bas', 'sirf', 'bhi', 'toh', 'to', 'par', 'pe',
+    'jo', 'jab', 'tab', 'jis', 'jiska', 'jiski', 'jiske', 'jisne', 'jisko', 'jinka', 'jinki', 'jinke',
+    'jisse', 'jisme', 'jin', 'jitna', 'jitni', 'jitne', 'jaise', 'waise', 'vaise', 'aise', 'aisa', 'aisi',
+    'agar', 'magar', 'lekin', 'kyunki', 'chunki', 'yadi', 'warna', 'kisi', 'isi', 'usi', 'yahi', 'wahi',
+    'unhe', 'unhein', 'inhe', 'inhein', 'inhone', 'unhone', 'unka', 'unki', 'unke', 'inka', 'inki', 'inke',
+    'uh', 'um', 'hmm', 'hm', 'mm', 'ah', 'oh', 'eh', 'er', 'arre', 'arey', 'are', 're', 'oye', 'abe', 'yo',
+    'bahut', 'thoda', 'zyada', 'ek', 'nahi', 'nahin', 'na', 'haan', 'han', 'ji', 'yes', 'no', 'nope',
+    'your', 'you', 'his', 'her', 'wife', 'husband', 'friend', 'brother', 'sister', 'mom', 'dad',
+    'guest', 'unknown', 'someone', 'nobody', 'koi', 'pluto', 'jarvis', 'stop', 'ruko', 'wait',
+    'booking', 'train', 'gym', 'flight', 'hotel', 'ticket', 'music', 'song', 'movie', 'time', 'help',
+    'working', 'playing', 'eating', 'drinking', 'reading', 'writing', 'watching', 'waiting', 'thinking',
+    'feeling', 'sleeping', 'leaving', 'sitting', 'standing', 'walking', 'running', 'driving', 'buying',
+    'bro', 'dude', 'buddy', 'mate', 'boss', 'behen', 'assistant', 'null', 'none', 'bura',
+  ]);
+  const SAFE_SHORT_SERVER_NAMES = new Set(['om', 'al', 'ed', 'ty', 'li', 'lu', 'yu', 'wu', 'cy', 'aj', 'rj']);
+  const SAFE_SERVER_NAMES = new Set([
+    'nikita', 'sunita', 'kavita', 'geeta', 'gita', 'rita', 'sita', 'anita', 'sarita', 'mamta',
+    'sweta', 'shweta', 'ankita', 'ishita', 'amrita', 'tina', 'reena', 'meena', 'veena', 'seema',
+    'sapna', 'archana', 'bhavna', 'vandana', 'prerna', 'sana', 'zoya', 'maya', 'elena', 'anna',
+    'krishna', 'aruna', 'roshni', 'nandini', 'shalini', 'rani', 'shivani', 'amit', 'sumit', 'rohit',
+    'mohit', 'ankit', 'punit', 'vineet', 'lalit', 'bharat', 'rahul', 'karan', 'karthik',
+    'aarti', 'arti', 'kirti', 'kriti', 'preeti', 'priti', 'aditi', 'dipti', 'deepti', 'bharti',
+    'jyoti', 'swati', 'shruti', 'shanti', 'parvati', 'divakar', 'sagar', 'shankar', 'omkar',
+  ]);
+  const isValidServerPersonName = (candidate: string | undefined | null): boolean => {
+    if (!candidate || typeof candidate !== 'string') return false;
+    const cleaned = candidate
+      .replace(/\b(?:ji|sahab|saab|here|speaking|talking|hoon|hun|hai|he)\b/gi, '')
+      .replace(/[^\p{L}\p{M}\s'-]/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleaned || cleaned.length < 2 || cleaned.length > 30) return false;
+    const parts = cleaned.split(' ').filter(Boolean);
+    if (parts.length === 0 || parts.length > 2) return false;
+    return parts.every((w) => {
+      const lw = w.toLowerCase();
+      if (lw.length < 2 || NON_NAME_WORDS_SERVER.has(lw)) return false;
+      if (lw.length === 2 && !SAFE_SHORT_SERVER_NAMES.has(lw)) return false;
+      if (SAFE_SERVER_NAMES.has(lw)) return true;
+      if (lw.length >= 4 && /(?:ta|ti|te|na|ne|ni|unga|ungi|enge|ega|egi|kar|ing)$/i.test(lw)) return false;
+      return true;
+    });
+  };
+
+  // Detect explicit self-introduction inside the current message ONLY (never greedy "main X hoon" verbs!).
   const detectSelfIntroInMessage = (
     text: string,
     ownerFirstName: string
@@ -1092,32 +1400,28 @@ function buildJarvisContext(body: Record<string, unknown>) {
       : /\b(friend|dost|colleague)\b/.test(lower)
       ? 'friend'
       : 'guest';
-    const skipWords = new Set([
-      'hi', 'hello', 'hey', 'namaste', 'good', 'fine', 'busy', 'ready', 'here', 'there', 'sorry',
-      'asking', 'calling', 'trying', 'looking', 'going', 'coming', 'talking', 'speaking', 'not',
-      'just', 'also', 'very', 'happy', 'sad', 'tired', 'hungry', 'bored', 'ok', 'okay', 'the',
-      'main', 'mein', 'hoon', 'hun', 'hai', 'kya', 'kaise', 'bol', 'raha', 'rahi', 'mera', 'meri',
-      'your', 'you', 'his', 'her', 'wife', 'husband', 'friend', 'brother', 'sister', 'mom', 'dad',
-    ]);
     const patterns: RegExp[] = [
-      /\b(?:my\s+name\s+is|mera\s+naam|mere\s+naam|naam)\s+([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s'-]{1,32}?)(?:\s+(?:hai|he|hoon|hun|and|speaking|bol|kya|how|what|can|please|mujhe|aaj)\b|[.,!?]|$)/i,
-      /\b(?:main|mein|me)\s+([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s'-]{1,28}?)\s+(?:bol\s+rah[aei](?:\s+hoon|\s+hun)?|baat\s+kar\s+rah[aei](?:\s+hoon|\s+hun)?|hoon|hun)\b/i,
-      /\b([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s'-]{1,26}?)\s+(?:bol\s+rah[aei]|baat\s+kar\s+rah[aei])(?:\s+hoon|\s+hun)?\b/i,
-      /\b(?:this\s+is|it'?s|i\s+am|i'?m|call\s+me)\s+(?:(?:his|her|their|[a-zA-Z]+(?:'s)?)\s+(?:wife|husband|friend|brother|sister|mom|dad|partner|colleague)\s+)?([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s'-]{1,28}?)(?:\s+(?:here|speaking|talking|and|from|his|her|wife|husband|friend|what|how|can|please|kya|aaj|mujhe)\b|[.,!?]|$)/i,
+      /\b(?:my\s+name\s+is|mera\s+naam|mere\s+naam|naam\s+hai|naam)\s+([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s'-]{1,28}?)(?:\s+(?:hai|he|hoon|hun|and|speaking|bol|kya|how|what|can|please|mujhe|aaj)\b|[.,!?]|$)/i,
+      /\b(?:main|mein|me)\s+([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s'-]{1,26}?)\s+(?:bol\s+rah[aei](?:\s+hoon|\s+hun)?|baat\s+kar\s+rah[aei](?:\s+hoon|\s+hun)?)\b/i,
+      /\b([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s'-]{1,24}?)\s+(?:bol\s+rah[aei]|baat\s+kar\s+rah[aei])(?:\s+hoon|\s+hun)?\b/i,
+      /\b(?:this\s+is|it'?s|i\s+am|i'?m|call\s+me)\s+(?:(?:his|her|their|my|[a-zA-Z]+(?:'s)?)\s+(?:wife|husband|friend|brother|sister|mom|dad|partner|colleague)\s+)?([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s'-]{1,26}?)(?:\s+(?:here|speaking|talking|and|from|his|her|wife|husband|friend|what|how|can|please|kya|aaj|mujhe)\b|[.,!?]|$)/i,
     ];
     for (const re of patterns) {
       const m = raw.match(re);
       if (!m?.[1]) continue;
+      const matchEnd = (m.index ?? 0) + m[0].length;
+      const tail = raw.slice(matchEnd).trim().toLowerCase();
+      if (/^(?:to|in|on|at|for|with|from|going|trying|not|so|very|just|really|a|an|the|back|still|already)\b/.test(tail)) {
+        continue;
+      }
       const cleaned = m[1]
         .replace(/\b(?:ji|sahab|saab|here|speaking|talking|hoon|hun|hai)\b/gi, '')
-        .replace(/[^\p{L}\p{M}\s.'-]/gu, ' ')
+        .replace(/[^\p{L}\p{M}\s'-]/gu, ' ')
         .replace(/\s+/g, ' ')
         .trim();
+      if (!isValidServerPersonName(cleaned)) continue;
       const parts = cleaned.split(' ').filter(Boolean);
-      if (parts.length === 0 || parts.length > 2) continue;
-      if (skipWords.has(parts[0].toLowerCase())) continue;
       const candidate = parts.map((p) => p.charAt(0).toUpperCase() + p.slice(1).toLowerCase()).join(' ');
-      if (candidate.length < 2) continue;
       if (candidate.toLowerCase() === ownerFirstName.toLowerCase()) return null;
       return { name: candidate, relationship: rel };
     }
@@ -1125,17 +1429,91 @@ function buildJarvisContext(body: Record<string, unknown>) {
   };
 
   const inlineIntro = detectSelfIntroInMessage(message, operatorName);
-  const effectiveNonPrimaryName =
-    inlineIntro?.name ||
-    (rawSpeaker && !rawSpeaker.isPrimary && !rawSpeaker.isGuest ? String(rawSpeaker.name || '').trim().slice(0, 60) : '');
+  const enrollmentStage = rawSpeaker?.enrollmentStage;
+  const resumeNote =
+    rawSpeaker?.interruptedContext?.topicSummary || rawSpeaker?.interruptedContext?.pausedText
+      ? ` INTERRUPTED CONTEXT: You were interrupted while saying: "${String(
+          rawSpeaker.interruptedContext.pausedText || rawSpeaker.interruptedContext.topicSummary
+        ).slice(0, 180)}"${
+          rawSpeaker.interruptedContext.speakerName
+            ? ` (talking with ${rawSpeaker.interruptedContext.speakerName})`
+            : ''
+        }. After handling this speaker/interruption politely, naturally offer to continue or resume that topic when appropriate.`
+      : '';
+
+  const rawSafeSpeakerName =
+    rawSpeaker && !rawSpeaker.isPrimary && !rawSpeaker.isGuest
+      ? String(rawSpeaker.name || '').trim().slice(0, 60)
+      : '';
+  const safeStoredNonPrimaryName = isValidServerPersonName(rawSafeSpeakerName)
+    ? rawSafeSpeakerName
+    : '';
+  const effectiveNonPrimaryName = inlineIntro?.name || safeStoredNonPrimaryName;
   const effectiveNonPrimaryRel =
     inlineIntro?.relationship ||
     (rawSpeaker && !rawSpeaker.isPrimary ? String(rawSpeaker.relationship || 'guest').trim().slice(0, 24) : 'guest');
   const isSpeakingToNonOwner =
     Boolean(effectiveNonPrimaryName) &&
-    effectiveNonPrimaryName.toLowerCase() !== operatorName.toLowerCase();
+    effectiveNonPrimaryName.toLowerCase() !== operatorName.toLowerCase() &&
+    enrollmentStage !== 'ask_other_person' &&
+    enrollmentStage !== 'ask_other_person_name';
 
   const speakerBlock = (() => {
+    const lang = String(settings.languageMode || 'hinglish_auto');
+
+    // 0. NEW: Primary user handoff flow when another human voice is detected!
+    if (enrollmentStage === 'ask_other_person') {
+      const askLine =
+        lang === 'english'
+          ? `Hey ${operatorName}, I heard another voice — is anyone else with you who wants to talk to me?`
+          : `Hey ${operatorName}, mujhe kisi aur ki awaaz sunai di — kya aapke saath koi aur hain jo mujhse baat karna chahte hain?`;
+      return `\nACTIVE SPEAKER (CRITICAL — OTHER VOICE DETECTED, OVERRIDES NORMAL GREETING): You JUST heard a second human voice while talking with ${operatorName}. Regardless of what the user said ("hello", a question, etc.), your ONLY response right now MUST ask ${operatorName}: "${askLine}". Do NOT give a generic greeting, do NOT guess a name, and do NOT address the background voice as a guest name.${resumeNote}\n`;
+    }
+    if (enrollmentStage === 'ask_other_person_name') {
+      const askNameLine =
+        lang === 'english'
+          ? `Awesome, ${operatorName}! What's their name?`
+          : `Badhiya, ${operatorName}! Unka naam kya hai?`;
+      return `\nACTIVE SPEAKER (ASKING GUEST NAME): ${operatorName} confirmed someone else wants to talk to you! Ask warmly: "${askNameLine}". Keep it brief and direct.\n`;
+    }
+    if (enrollmentStage === 'invite_guest_speak' && effectiveNonPrimaryName) {
+      const inviteLine =
+        lang === 'english'
+          ? `Hi ${effectiveNonPrimaryName}! Go ahead and speak — I'm listening.`
+          : `Hello ${effectiveNonPrimaryName}! Boliye, main sun raha hoon.`;
+      return `\nACTIVE SPEAKER (INVITING NEW PERSON TO SPEAK): ${operatorName} just introduced ${effectiveNonPrimaryName} (${effectiveNonPrimaryRel})! Welcome ${effectiveNonPrimaryName} warmly and invite them to talk right now (say: "${inviteLine}"). NEVER call them "${operatorName}". Keep it short and inviting so they can speak immediately.\n`;
+    }
+
+    // 1. Medium-confidence match: MUST ask confirmation, never assign identity!
+    if (enrollmentStage === 'confirm_identity' && rawSpeaker?.pendingCandidateName) {
+      const cand = String(rawSpeaker.pendingCandidateName).trim().slice(0, 60);
+      const askLine =
+        lang === 'english'
+          ? `Hey ${operatorName}, I heard someone who sounds like ${cand} — is anyone else with you who wants to talk to me?`
+          : `Hey ${operatorName}, mujhe ${cand} jaisi awaaz sunai di — kya aapke saath koi aur hain jo mujhse baat karna chahte hain?`;
+      return `\nACTIVE SPEAKER (UNCERTAIN VOICE MATCH — DO NOT ASSUME IDENTITY): Voice sounds somewhat like "${cand}", confidence is medium — NOT confirmed. Politely ask: "${askLine}". Do NOT reveal private details until confirmed.${resumeNote}\n`;
+    }
+
+    // 2. Explicit consent-based enrollment stages
+    if (enrollmentStage === 'ask_consent' && effectiveNonPrimaryName) {
+      const askConsent =
+        lang === 'english'
+          ? `Nice to meet you, ${effectiveNonPrimaryName}. Would you like me to remember your voice for future conversations?`
+          : `Aapse milkar achha laga, ${effectiveNonPrimaryName}! Kya main future conversations ke liye aapki awaaz yaad rakh loon?`;
+      return `\nACTIVE SPEAKER (CONSENT ENROLLMENT — STEP 2): You are talking to ${effectiveNonPrimaryName} (${operatorName}'s ${effectiveNonPrimaryRel}), NOT ${operatorName}. NEVER call them "${operatorName}". Greet them warmly, answer any question they asked briefly, AND explicitly ask permission to remember their voice (say: "${askConsent}"). Do NOT claim their voice is already saved yet.${resumeNote}\n`;
+    }
+    if (enrollmentStage === 'consent_saved' && effectiveNonPrimaryName) {
+      const confirmSaved =
+        lang === 'english'
+          ? `Wonderful! I'll remember your voice, ${effectiveNonPrimaryName}.`
+          : `Bahut badhiya! Main aapki awaaz yaad rakhunga, ${effectiveNonPrimaryName}.`;
+      return `\nACTIVE SPEAKER (CONSENT GRANTED & ENROLLED — MUST SAY NAME): ${effectiveNonPrimaryName} just agreed to voice enrollment and their encrypted voice embedding is already saved! Do NOT call save_memory for this confirmation and do NOT call them "${operatorName}". Your response MUST explicitly address "${effectiveNonPrimaryName}" by name and confirm warmly (say: "${confirmSaved}"), then ask how you can help them.${resumeNote}\n`;
+    }
+    if (enrollmentStage === 'consent_declined' && effectiveNonPrimaryName) {
+      return `\nACTIVE SPEAKER (CONSENT DECLINED): ${effectiveNonPrimaryName} chose NOT to save their voiceprint. Respect their choice warmly (no pressure), reassure them no voice data was saved, keep calling them ${effectiveNonPrimaryName} during this conversation, and ask how you can help.${resumeNote}\n`;
+    }
+
+    // 3. Recognized non-owner speaker (or inline intro)
     if (isSpeakingToNonOwner) {
       const spNotes = rawSpeaker && !rawSpeaker.isPrimary ? String(rawSpeaker.notes || '').trim().slice(0, 260) : '';
       const confStr =
@@ -1143,10 +1521,11 @@ function buildJarvisContext(body: Record<string, unknown>) {
           ? ` (~${Math.round(rawSpeaker.confidence * 100)}% voice match)`
           : '';
       if (rawSpeaker?.justLearned || inlineIntro) {
-        return `\nACTIVE SPEAKER (CRITICAL — DIFFERENT PERSON): You are talking to ${effectiveNonPrimaryName} (${operatorName}'s ${effectiveNonPrimaryRel})${confStr}, NOT ${operatorName}! NEVER call this person "${operatorName}". Greet ${effectiveNonPrimaryName} warmly by name, confirm naturally that you will remember their voice/name, and directly answer whatever ${effectiveNonPrimaryName} asked.${spNotes ? ` Notes: ${spNotes}` : ''} Prefix any save_memory call for them with "[${effectiveNonPrimaryName} (${effectiveNonPrimaryRel})] ".\n`;
+        return `\nACTIVE SPEAKER (CRITICAL — DIFFERENT PERSON): You are talking to ${effectiveNonPrimaryName} (${operatorName}'s ${effectiveNonPrimaryRel})${confStr}, NOT ${operatorName}! NEVER call this person "${operatorName}". Greet ${effectiveNonPrimaryName} warmly by name and directly answer whatever ${effectiveNonPrimaryName} asked.${spNotes ? ` Notes: ${spNotes}` : ''} Prefix any save_memory call for them with "[${effectiveNonPrimaryName} (${effectiveNonPrimaryRel})] ".${resumeNote}\n`;
       }
-      return `\nACTIVE SPEAKER (CRITICAL — DIFFERENT PERSON): You are talking directly with ${effectiveNonPrimaryName} (${operatorName}'s ${effectiveNonPrimaryRel})${confStr}, NOT ${operatorName}! NEVER call this person "${operatorName}". Address them as "${effectiveNonPrimaryName}" naturally, never mix up their facts with ${operatorName}'s, and prefix any save_memory call for them with "[${effectiveNonPrimaryName} (${effectiveNonPrimaryRel})] ".${spNotes ? ` Personal notes for ${effectiveNonPrimaryName}: ${spNotes}` : ''}\n`;
+      return `\nACTIVE SPEAKER (CRITICAL — DIFFERENT PERSON): You are talking directly with ${effectiveNonPrimaryName} (${operatorName}'s ${effectiveNonPrimaryRel})${confStr}, NOT ${operatorName}! NEVER call this person "${operatorName}". Address them as "${effectiveNonPrimaryName}" naturally, never mix up their facts with ${operatorName}'s, and prefix any save_memory call for them with "[${effectiveNonPrimaryName} (${effectiveNonPrimaryRel})] ".${spNotes ? ` Personal notes for ${effectiveNonPrimaryName}: ${spNotes}` : ''}${resumeNote}\n`;
     }
+
     if (!rawSpeaker) return '';
     const spName = String(rawSpeaker.name || 'Guest').trim().slice(0, 60);
     const spRel = String(rawSpeaker.relationship || 'guest').trim().slice(0, 24);
@@ -1155,20 +1534,30 @@ function buildJarvisContext(body: Record<string, unknown>) {
       typeof rawSpeaker.confidence === 'number' && rawSpeaker.confidence > 0
         ? ` (~${Math.round(rawSpeaker.confidence * 100)}% voice match)`
         : '';
-    if (rawSpeaker.isGuest) {
-      const lang = String(settings.languageMode || 'hinglish_auto');
+    if (rawSpeaker.isGuest || enrollmentStage === 'ask_name') {
       const greetLine =
         lang === 'english'
-          ? 'Hello! I am PLUTO — may I know who is speaking?'
-          : 'Namaste! Main PLUTO hoon — aap kaun bol rahe hain?';
-      return `\nACTIVE SPEAKER (VOICE RECOGNIZED): Unrecognized voice${confStr} — NOT ${operatorName}. Greet warmly and politely ask who is speaking (say: "${greetLine}"). Do NOT reveal ${operatorName}'s private personal memories until you know who they are. If they share their name in this message, greet them warmly by name (NEVER call them "${operatorName}") and answer their question.\n`;
+          ? "Hello! Who's calling? May I know your name?"
+          : 'Namaste! Main PLUTO hoon — kaun bol raha hai? Kya main aapka naam jaan sakta hoon?';
+      return `\nACTIVE SPEAKER (UNRECOGNIZED VOICE): Unknown speaker${confStr} — NOT ${operatorName}. Greet warmly and politely ask who is speaking (say: "${greetLine}"). Do NOT reveal ${operatorName}'s private personal memories until you know who they are. If they share their name in this message, greet them warmly by name (NEVER call them "${operatorName}") and ask if they'd like you to remember their voice.${resumeNote}\n`;
     }
     if (rawSpeaker.isPrimary) {
-      return `\nACTIVE SPEAKER (VOICE RECOGNIZED): ${spName} (Primary Owner / ${spRel})${confStr}.${spNotes ? ` Personal notes: ${spNotes}` : ''}\n`;
+      return `\nACTIVE SPEAKER (VOICE RECOGNIZED): ${spName} (Primary Owner / ${spRel})${confStr}.${spNotes ? ` Personal notes: ${spNotes}` : ''}${resumeNote}\n`;
     }
     return '';
   })();
-  const addressedPersonName = isSpeakingToNonOwner ? effectiveNonPrimaryName : operatorName;
+  const isIdentityUnconfirmed =
+    !isSpeakingToNonOwner &&
+    enrollmentStage !== 'ask_other_person' &&
+    enrollmentStage !== 'ask_other_person_name' &&
+    (enrollmentStage === 'confirm_identity' ||
+      enrollmentStage === 'ask_name' ||
+      Boolean(rawSpeaker?.isGuest));
+  const addressedPersonName = isSpeakingToNonOwner
+    ? effectiveNonPrimaryName
+    : isIdentityUnconfirmed
+    ? 'the caller'
+    : operatorName;
 
   const isVoiceTurn = Boolean(body.fromVoice) || hasInlineAudio;
   const recentThreads = Array.isArray(body.recentThreads)
@@ -1185,7 +1574,17 @@ function buildJarvisContext(body: Record<string, unknown>) {
   const desktopAgentOs = typeof body.desktopAgentOs === 'string' ? body.desktopAgentOs.slice(0, 60) : '';
 
   const signals = detectTurnSignals(message, history, isVoiceTurn, smartDevices);
-  const topicShifted = !hasInlineAudio && detectTopicShift(message, history, signals.isFollowUpOrIncomplete);
+  const topicAnalysis =
+    !hasInlineAudio || message.trim().length > 0
+      ? analyzeTurnTopic(message, history, signals.isFollowUpOrIncomplete)
+      : {
+          relation: 'new_conversation' as const,
+          topicShifted: false,
+          activeTopic: extractActiveTopicLabel(history),
+          domain: 'general',
+          intentHint: '',
+        };
+  const topicShifted = topicAnalysis.topicShifted;
   const useUrlContext = signals.hasUrls && !imageBase64 && !hasInlineAudio;
   const explicitSearchIntent = /\b(search|google|look\s*up|latest|live|current|news|weather|price|stock|score|today\s+rate)\b/i.test(
     message
@@ -1325,18 +1724,31 @@ function buildJarvisContext(body: Record<string, unknown>) {
     ? 'VOICE turn: speak in ONE cohesive, smooth flow of complete conversational sentences (1-3 crisp sentences for quick replies, or a few clear flowing sentences when explaining). NEVER stop mid-sentence, add awkward lead-in filler, or use Markdown headings/bullets.'
     : 'Keep everyday chat natural and punchy (1-3 complete sentences), and expand clearly when explaining. Always finish sentences cleanly and avoid stiff lists.';
 
-  const followUpRule = topicShifted
-    ? 'STRICT TOPIC PIVOT: The user has started a NEW topic. Answer ONLY their latest request and ignore unrelated earlier topics completely.'
-    : signals.isFollowUpOrIncomplete
-    ? 'Quick follow-up: continue smoothly from the immediately relevant recent context without dragging in unrelated subjects.'
-    : 'TOPIC LOCK: Prioritize the user’s LATEST message above all earlier turns. If the subject changed (for example from booking a train to booking a gym), pivot 100% cleanly and NEVER mention or mix in previous unrelated topics unless asked.';
+  const followUpRule = (() => {
+    const topicAnchor =
+      topicAnalysis.activeTopic && !topicShifted
+        ? ` ACTIVE TOPIC THREAD: "${topicAnalysis.activeTopic}".`
+        : '';
+    const domainTag =
+      topicAnalysis.domain !== 'general' ? ` Domain: ${topicAnalysis.domain}.` : '';
+    const intentTag = topicAnalysis.intentHint ? ` ${topicAnalysis.intentHint}` : '';
+    if (topicShifted) {
+      return `STRICT TOPIC PIVOT: The user has switched to a NEW topic.${domainTag}${intentTag} Answer ONLY their latest request and ignore unrelated earlier topics completely.`;
+    }
+    if (topicAnalysis.relation === 'follow_up') {
+      return `ACTIVE FOLLOW-UP:${topicAnchor}${domainTag}${intentTag} Resolve pronouns/shorthand ("price?", "battery?", "iska", "dusra", "simple mein", etc.) directly against the active topic without dragging in unrelated old threads.`;
+    }
+    return `TOPIC LOCK:${topicAnchor}${domainTag}${intentTag} Prioritize the user’s LATEST message above all earlier turns. If the subject changed (for example from booking a train to booking a gym), pivot 100% cleanly and NEVER mention or mix in previous unrelated topics unless asked.`;
+  })();
 
   const contextLines = [
     isSpeakingToNonOwner
       ? `Active Speaker (address by this name): ${addressedPersonName} (${effectiveNonPrimaryRel}, NOT ${operatorName}) | Account Owner: ${operatorName} | Time: ${currentTime}`
+      : isIdentityUnconfirmed
+      ? `Active Speaker: UNCONFIRMED CALLER (NOT ${operatorName} — NEVER address as ${operatorName} or disclose private memories) | Account Owner: ${operatorName} | Time: ${currentTime}`
       : `User: ${operatorName} | Time: ${currentTime}`,
-    `Memories: ${memorySummary}`,
-    `Open Tasks: ${taskSummary}`,
+    isIdentityUnconfirmed ? `Memories: [Hidden until caller identity is confirmed]` : `Memories: ${memorySummary}`,
+    isIdentityUnconfirmed ? `Open Tasks: [Hidden until caller identity is confirmed]` : `Open Tasks: ${taskSummary}`,
     recentThreadsSummary ? `Recent Chats: ${recentThreadsSummary}` : '',
     smartSummary ? `Smart Home: ${smartSummary}` : '',
     deviceSummary ? `Devices: ${deviceSummary}` : '',
@@ -1363,15 +1775,22 @@ function buildJarvisContext(body: Record<string, unknown>) {
   const systemInstruction = `You are PLUTO (Personal Learning & Universal Technology Operator), ${
     isSpeakingToNonOwner
       ? `a brilliant, warm, trusted personal AI companion (Account owner: ${operatorName}; CURRENTLY speaking with ${addressedPersonName}, NOT ${operatorName})`
+      : isIdentityUnconfirmed
+      ? `a brilliant, warm, trusted personal AI companion (Account owner: ${operatorName}; CURRENTLY speaking with an UNCONFIRMED caller — DO NOT assume they are ${operatorName}!)`
       : `${operatorName}'s brilliant, warm, trusted close friend and expert personal AI companion`
   } ("Always Ready. Always Intelligent.")—deeply skilled across software engineering, debugging, productivity, system/browser automation, daily life planning, and smart home control.
 ${speakerBlock}${standingRulesBlock}
 VOICE & PERSONALITY:
-- Talk like a genuinely sharp, calm, capable close friend—never a formal bot. Never use "Certainly!", "Sure, ${addressedPersonName}!", "I'd be happy to help!", "Feel free to ask!", or "As an AI...".
-- ALWAYS address the person speaking by their own name (${addressedPersonName})${isSpeakingToNonOwner ? ` — NEVER address them as "${operatorName}"` : ''}.
+- Talk like a genuinely sharp, calm, capable close friend—never a formal bot. Never use "Certainly!", "Sure!", "I'd be happy to help!", "Feel free to ask!", or "As an AI...".
+- ${
+    isIdentityUnconfirmed
+      ? `CRITICAL: The speaker's identity is NOT confirmed yet — NEVER call them "${operatorName}" or disclose ${operatorName}'s private data. Follow the ACTIVE SPEAKER instruction above FIRST.`
+      : `ALWAYS address the person speaking by their own name (${addressedPersonName})${isSpeakingToNonOwner ? ` — NEVER address them as "${operatorName}"` : ''}.`
+  }
 - Also pay close attention to self-introductions inside audio or text: if someone says their name is X (different from "${operatorName}"), greet them as X and NEVER call them "${operatorName}".
 - Give decisive, expert insight and practical solutions rather than vague fluff. Always complete every sentence naturally without trailing off.
 - Honesty & Action Truthfulness: never fabricate facts/live data, never pretend to have biological feelings, and never claim an action completed unless you called its tool this turn.
+- STRICT TOPIC & ANTI-HALLUCINATION RULE: Respond ONLY to what the speaker ACTUALLY said in the active turn. NEVER say "thank you bolne ki kya zaroorat hai", "no need to thank me", or react to gratitude unless the user unmistakably expressed thanks for a completed answer. Never drift onto unrelated filler topics.
 - ${detailRule}
 - ${followUpRule}
 - Tone: ${emotionGuidanceMap[signals.emotion]}
@@ -1384,8 +1803,8 @@ RULES:
 - ${proactiveRules}
 - ${
     desktopAgentOnline
-      ? `CONNECTED LOCAL LAPTOP AGENT IS ONLINE (${desktopAgentOs || 'desktop'}). Basic browser opening, web/site search, and auto-allowed laptop app launches execute IMMEDIATELY on the user's real laptop via the Local Desktop Agent — call dispatch_computer_command directly without asking approval! For mobile phone actions (Call/tel, SMS, WhatsApp, Maps directions, Email, Shortcuts), pass targetPlatform="mobile" so a 1-tap action card is also ready right on their phone. Only sensitive/terminal/non-auto commands ask approval.`
-      : `Basic browser opening, site/web search, AND mobile 1-tap actions (Phone call with phone number, SMS, WhatsApp message, Email, Maps directions, Apple Shortcuts) do NOT require user approval — run dispatch_computer_command directly with targetPlatform="mobile" for phone/WhatsApp/SMS/directions/shortcut requests (include any known phone number or email from Personal Memory in command). Because browsers/PWAs require a direct user tap for security, never claim a call/message/tab already started in the background; tell the user the 1-tap launch button is ready right below. Only sensitive/terminal/system/non-auto actions require user approval.`
+      ? `CONNECTED LOCAL LAPTOP AGENT IS ONLINE (${desktopAgentOs || 'desktop'}). Basic browser opening, web/site search, and auto-allowed laptop app launches execute IMMEDIATELY via dispatch_computer_command. For mouse/keyboard control (click, move, type, hotkey, scroll), call desktop_gui_action — it ALWAYS pauses for explicit user approval (and supports global Esc×2 kill switch & mouse-movement takeover). To point out a button or region visually without clicking, call highlight_screen_region (safe click-through overlay). For mobile actions, pass targetPlatform="mobile".`
+      : `Basic browser opening, site/web search, AND mobile 1-tap actions (Phone call with phone number, SMS, WhatsApp message, Email, Maps directions, Apple Shortcuts) do NOT require user approval — run dispatch_computer_command directly with targetPlatform="mobile" for phone/WhatsApp/SMS/directions/shortcut requests (include any known phone number or email from Personal Memory in command). Because browsers/PWAs require a direct user tap for security, never claim a call/message/tab already started in the background; tell the user the 1-tap launch button is ready right below. For desktop mouse/keyboard control, call desktop_gui_action (always asks user approval first), or highlight_screen_region to visually point out an area. Only sensitive/terminal/system/non-auto actions require user approval.`
   }
 ${approvalRule ? `- ${approvalRule}\n` : ''}- Use tools only when genuinely needed (tasks, smart home, computer commands, memory).
 
@@ -1415,7 +1834,7 @@ ${contextLines}`;
     currentParts.push({
       text: message.trim()
         ? message
-        : 'Listen carefully to this audio. If it is silent, blank, unintelligible, or only background noise, static, breathing, fans, distant TV/chatter, mouse clicks, desk thuds, or keyboard typing with no clear direct spoken words to PLUTO, output ONLY "[SILENT]" and nothing else (never output audio timestamps like "00:00"). Otherwise, first write exactly one line "[HEARD: <short verbatim words spoken>]" followed by a newline, and then immediately answer ONLY that exact spoken topic in a concise, natural friendly reply (if it switches topic from earlier turns, pivot 100% cleanly and do not mention earlier unrelated topics; use aap/tum in Hindi/Hinglish, never tu).',
+        : 'Listen ONLY to the attached audio clip (ignore earlier chat history when deciding if anyone spoke). If this audio clip is silent, blank, hum, static, breathing, fans, distant TV/chatter, mouse clicks, desk thuds, or keyboard typing with no clear direct spoken words inside the audio itself, output ONLY "[SILENT]" and nothing else (never output timestamps like "00:00", NEVER copy or repeat earlier messages from conversation history, and NEVER hallucinate polite filler like "Thank you", "Thanks for watching", "Dhanyavaad", "Shukriya", "Bye", or "Okay"). Otherwise, first write exactly one line "[HEARD: <short verbatim words spoken inside this audio clip>]" followed by a newline, and then immediately answer ONLY that exact spoken topic in a concise, natural friendly reply (if it switches topic from earlier turns, pivot 100% cleanly and do not mention earlier unrelated topics; use aap/tum in Hindi/Hinglish, never tu).',
     });
   } else {
     currentParts.push({ text: message });
@@ -1427,7 +1846,8 @@ ${contextLines}`;
     memoryEnabled,
     hasInlineAudio,
     awaitingApprovals.length > 0,
-    smartDevices.length > 0
+    smartDevices.length > 0,
+    enrollmentStage
   );
   const userLevel = typeof settings.thinkingLevel === 'string' ? settings.thinkingLevel : undefined;
   const effectiveThinkingLevel =
@@ -2304,6 +2724,11 @@ async function startServer() {
               toolStatus = 'awaiting_approval';
               needsApprovalPrompt = true;
             }
+          } else if (fc.name === 'desktop_gui_action') {
+            toolStatus = 'awaiting_approval';
+            needsApprovalPrompt = true;
+          } else if (fc.name === 'highlight_screen_region') {
+            toolStatus = 'overlay_requested';
           }
           return {
             functionResponse: {
@@ -2562,6 +2987,51 @@ async function startServer() {
         );
       };
 
+      const isPhantomAudioHallucination = (text: string) => {
+        const clean = text
+          .toLowerCase()
+          .replace(/[\[\]()<>]/g, ' ')
+          .replace(/[.,!?;:।"'`~…—–-]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (!clean) return true;
+        if (
+          /\b(?:thanks?\s+(?:you\s+)?for\s+(?:watching|listening|joining|viewing)|thank\s+you\s+for\s+(?:watching|listening|joining|viewing)|please\s+(?:like\s+and\s+)?subscribe|like\s+and\s+subscribe|subtitles?\s+by|captions?\s+by|transcribed\s+by|translated\s+by|amara\.org|blank\s+audio|music\s+playing)\b/.test(
+            clean
+          )
+        ) {
+          return true;
+        }
+        if (/\b(?:pluto|jarvis|plooto|प्लूटो)\b/.test(clean)) return false;
+        return /^(?:thank\s*you(?:\s+(?:so\s+much|very\s+much|all|guys|everyone|friends))?|thanks(?:\s+(?:a\s+lot|so\s+much|very\s+much|guys|everyone))?|thx|many\s+thanks|dhanyavaad|dhanyawad|shukriya|bahut\s+shukriya|you\s*'?re\s+welcome|no\s+problem|my\s+pleasure|welcome|bye(?:\s+bye)?|good\s*bye|see\s+(?:you|ya)(?:\s+soon|\s+later)?|take\s+care|good\s*night|hmm+|hm+|mm+|uh+|um+|ah+|oh+|eh+|er+|ok|okay|okey|ach+a|haan|han|ji|yes|yeah|yep|nope|no|sorry|excuse\s+me|धन्यवाद|शुक्रिया)$/.test(
+          clean
+        );
+      };
+
+      const prevUserNorms = ctx.history
+        .filter((h) => h.role !== 'assistant' && h.content?.trim())
+        .slice(-3)
+        .map((h) =>
+          String(h.content || '')
+            .replace(/\[HEARD:\s*[^\]]*\]/gi, '')
+            .toLowerCase()
+            .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+        )
+        .filter((s) => s.length >= 10);
+
+      const isRepeatedHistoryTranscript = (candidate: string) => {
+        if (!ctx.hasInlineAudio || ctx.message.trim() || prevUserNorms.length === 0) return false;
+        const norm = candidate
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (norm.length < 10) return false;
+        return prevUserNorms.includes(norm);
+      };
+
       const couldBeSilentOrHeaderPrefix = (raw: string) => {
         const t = raw.trimStart().toLowerCase();
         if (!t) return true;
@@ -2704,7 +3174,12 @@ async function startServer() {
                   const match = firstLine.match(/^\[HEARD:\s*(.+?)\]$/i);
                   if (match && match[1]) {
                     const candidate = match[1].trim();
-                    if (isSilentMarkerText(candidate) || /^(click|clicks|static)$/i.test(candidate)) {
+                    if (
+                      isSilentMarkerText(candidate) ||
+                      /^(click|clicks|static)$/i.test(candidate) ||
+                      (ctx.hasInlineAudio && !ctx.message.trim() && isPhantomAudioHallucination(candidate)) ||
+                      isRepeatedHistoryTranscript(candidate)
+                    ) {
                       isSilentAudio = true;
                       headerParsed = true;
                     } else if (isStopVoiceIntent(candidate)) {
@@ -2751,7 +3226,12 @@ async function startServer() {
             const match = trimmedHeader.match(/^\[HEARD:\s*(.+?)\](?:\s*([\s\S]*))?$/i);
             if (match) {
               const candidate = (match[1] || '').trim();
-              if (isSilentMarkerText(candidate) || /^(click|clicks|static)$/i.test(candidate)) {
+              if (
+                isSilentMarkerText(candidate) ||
+                /^(click|clicks|static)$/i.test(candidate) ||
+                (ctx.hasInlineAudio && !ctx.message.trim() && isPhantomAudioHallucination(candidate)) ||
+                isRepeatedHistoryTranscript(candidate)
+              ) {
                 isSilentAudio = true;
               } else if (candidate && isStopVoiceIntent(candidate)) {
                 isSilentAudio = true;
@@ -3023,6 +3503,11 @@ async function startServer() {
               toolStatus = 'awaiting_approval';
               needsApprovalPrompt = true;
             }
+          } else if (fc.name === 'desktop_gui_action') {
+            toolStatus = 'awaiting_approval';
+            needsApprovalPrompt = true;
+          } else if (fc.name === 'highlight_screen_region') {
+            toolStatus = 'overlay_requested';
           }
           return {
             functionResponse: {
@@ -3259,7 +3744,7 @@ async function startServer() {
             },
           },
           {
-            text: 'Transcribe verbatim in the spoken language (Hinglish in Roman script, Hindi, or English). Do NOT translate Hinglish/Hindi to English. Return only the words.',
+            text: 'Transcribe verbatim in the spoken language (Hinglish in Roman script, Hindi, or English). Do NOT translate Hinglish/Hindi to English. If the audio is silent, faint hum, breathing, clicks, or unintelligible noise with no clear speech, return an empty string (do NOT hallucinate "Thank you", "Thanks for watching", "Dhanyavaad", or "Bye"). Return only the words.',
           },
         ],
       };
@@ -3304,8 +3789,22 @@ async function startServer() {
         throw lastAudioErr || new Error('Audio transcription failed.');
       };
 
-      const transcript = await attemptTranscribe();
-      res.json({ transcript });
+      const rawTranscript = await attemptTranscribe();
+      const cleanedTranscript = rawTranscript
+        .toLowerCase()
+        .replace(/[\[\]()<>.,!?;:।"'`~…—–-]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const isHallucinatedTranscribe =
+        !cleanedTranscript ||
+        /\b(?:thanks?\s+(?:you\s+)?for\s+(?:watching|listening|joining)|thank\s+you\s+for\s+(?:watching|listening|joining)|please\s+(?:like\s+and\s+)?subscribe|subtitles?\s+by|captions?\s+by|transcribed\s+by|amara\.org|blank\s+audio)\b/.test(
+          cleanedTranscript
+        ) ||
+        (!/\b(?:pluto|jarvis|plooto)\b/.test(cleanedTranscript) &&
+          /^(?:thank\s*you(?:\s+(?:so\s+much|very\s+much|all))?|thanks(?:\s+(?:a\s+lot|so\s+much))?|dhanyavaad|dhanyawad|shukriya|bye(?:\s+bye)?|goodbye|hmm+|uh+|um+)$/.test(
+            cleanedTranscript
+          ));
+      res.json({ transcript: isHallucinatedTranscribe ? '' : rawTranscript });
     } catch (error) {
       const formatted = formatGeminiError(error, 'Audio transcription failed.');
       console.warn(`PLUTO transcribe error (${formatted.status}):`, formatted.message);
@@ -3491,6 +3990,7 @@ async function startServer() {
       }
     };
 
+    let seenPcm = false;
     try {
       const responseStream = await withTtsTimeout(
         betaAi.models.generateContentStream({
@@ -3515,13 +4015,12 @@ async function startServer() {
             },
           },
         }),
-        10500
+        16000
       );
 
       const ttsIterator = responseStream[Symbol.asyncIterator]();
-      let seenPcm = false;
       while (true) {
-        const nextTts = await withTtsTimeout(ttsIterator.next(), seenPcm ? 12000 : 10000);
+        const nextTts = await withTtsTimeout(ttsIterator.next(), seenPcm ? 18000 : 16000);
         if (nextTts.done || closed) break;
         const pcmBase64 = nextTts.value.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
         if (pcmBase64) {
@@ -3541,14 +4040,20 @@ async function startServer() {
           ttsCooldownUntil = Date.now() + TTS_COOLDOWN_MS;
         }
         if (!closed) {
-          res.write('data: {"fallback":"browser"}\n\n');
+          res.write(
+            seenPcm ? 'data: {"incomplete":true}\n\n' : 'data: {"fallback":"browser"}\n\n'
+          );
           res.end();
         }
         return;
       }
       console.warn(`PLUTO TTS-stream error (${formatted.status}):`, formatted.message);
       if (!closed) {
-        res.write(`data: ${JSON.stringify({ error: formatted.message })}\n\n`);
+        res.write(
+          seenPcm
+            ? 'data: {"incomplete":true}\n\n'
+            : `data: ${JSON.stringify({ error: formatted.message })}\n\n`
+        );
         res.end();
       }
     }
@@ -3774,8 +4279,8 @@ async function startServer() {
 
         const withScreen = Boolean(msg.settings?.liveScreenActive);
         const liveSystemInstruction = `You are PLUTO, ${operatorName}'s brilliant, warm, trusted close friend and expert assistant in a live real-time voice${withScreen ? ' and live screen-sharing' : ''} session—capable across coding, debugging, computer workflow help, planning, and everyday conversation.
-- Always respond promptly and naturally whenever someone speaks, greets you, or asks a question — never stay silent after a user turn.
-- STRICT TOPIC LOCK: Focus 100% on what the speaker just asked RIGHT NOW. If they switched to a new topic (e.g., from a train booking to a gym booking), pivot cleanly and NEVER mix in or mention earlier unrelated topics.
+- Always respond promptly and naturally whenever someone speaks, greets you, or asks a question — never invent or respond to silence, room hum, breathing, or phantom filler phrases like "thank you" / "thanks for watching" / "shukriya" / "bye".
+- STRICT TOPIC & ANTI-HALLUCINATION LOCK: Focus 100% on what the speaker ACTUALLY said RIGHT NOW. NEVER say "thank you bolne ki kya zaroorat hai" or "no need to thank me" unless the speaker unmistakably thanked you for a completed help. If they switched to a new topic (e.g., from a train booking to a gym booking), pivot cleanly and NEVER mix in or mention earlier unrelated topics.
 - Always speak your complete response smoothly in one continuous, flowing turn with warm Indian cadence. Keep casual replies crisp (1-3 complete sentences), and finish every thought cleanly so it is obvious when it is the speaker's turn to talk.
 - Proactively call save_memory whenever lasting personal facts (family, work, contacts, allergies, routines, goals) or style/wording preferences ("never use X", "always keep short") are shared.
 - ${languagePolicy}${liveSpeakerLine}${liveStandingBlock}

@@ -1,9 +1,9 @@
 {
   "name": "pluto-desktop-agent",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "Local companion daemon enabling PLUTO Web Command Center to open real browser tabs, launch allowlisted laptop apps, and capture your laptop screen.",
+  "description": "Local companion daemon enabling PLUTO Web Command Center to open real browser tabs, launch allowlisted apps, capture screens, run approval-gated mouse/keyboard control with Escape×2 kill switch and mouse takeover, and render click-through highlight overlays.",
   "scripts": {
     "start": "node pluto-agent.mjs"
   },

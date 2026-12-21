@@ -53,12 +53,20 @@ const STOPWORDS = new Set([
   'the', 'and', 'for', 'with', 'that', 'this', 'from', 'have', 'are', 'was', 'were', 'your', 'you',
   'can', 'will', 'would', 'should', 'could', 'about', 'into', 'what', 'when', 'where', 'which',
   'how', 'why', 'want', 'need', 'just', 'like', 'some', 'more', 'very', 'also', 'please', 'tell',
-  'help', 'kya', 'hai', 'hain', 'hoon', 'mera', 'meri', 'mere', 'mujhe', 'aap', 'tum', 'kar',
-  'karo', 'karna', 'batao', 'bataiye', 'mein', 'aur', 'par', 'se', 'ke', 'ki', 'ka', 'ko', 'toh',
+  'help', 'give', 'good', 'best', 'know', 'kya', 'hai', 'hain', 'hoon', 'mera', 'meri', 'mere',
+  'mujhe', 'aap', 'tum', 'kar', 'karo', 'karna', 'bata', 'batao', 'bataiye', 'mein', 'aur', 'par',
+  'se', 'ke', 'ki', 'ka', 'ko', 'toh', 'aaj', 'kal', 'abhi', 'bhai', 'yaar', 'pluto', 'jarvis',
+  'hindi', 'english', 'hinglish', 'option', 'options', 'wala', 'wali', 'wale', 'matlab',
 ]);
 
+const EXPLICIT_TOPIC_PIVOT_RE =
+  /\b(by\s+the\s+way|btw|anyway|forget\s+that|never\s*mind|leave\s+that|change\s+(?:the\s+)?topic|different\s+(?:topic|question)|new\s+(?:topic|question)|chhodo\s+(?:woh|wo|use|ye|yeh)|(?:woh|wo|ye|yeh)\s+chhodo|chhod\s+do|alag\s+(?:baat|sawaal|topic)|ek\s+(?:aur|alag)\s+(?:baat|sawaal)|achha\s+ek\s+baat\s+bata|waise\s+ek\s+baat)\b/i;
+
 const ANAPHORIC_FOLLOWUP_RE =
-  /\b(it|that|this|those|these|them|same|more|else|again|continue|next|previous|earlier|above|iska|uska|inki|unki|yeh|ye|woh|wo|aur|phir|dobara|baki|detail|details|explain\s+more|tell\s+me\s+more)\b/i;
+  /\b(it|its|that|this|those|these|them|same|more|else|again|continue|next|previous|earlier|above|iska|iski|iske|isme|uska|uski|uske|usme|inki|unki|yeh|ye|woh|wo|wahi|aur|phir|dobara|baki|dusra|doosra|koi\s+aur|kaunsa|kaunsi|kaunse|konsa|konsi|inmein\s+se|dono\s+mein\s+se|which\s+one|which\s+is\s+better|best\s+one|detail|details|explain\s+more|tell\s+me\s+more|short\s+mein|simple\s+mein|compare|pros|cons|alternative|example|step\s*\d+|cheaper|sasta|faster|better|translate|summarize)\b/i;
+
+const IMPLICIT_ATTRIBUTE_FOLLOWUP_RE =
+  /^\s*(?:and\s+|aur\s+|what\s+about\s+|how\s+about\s+|how\s+is\s+|how\s+much\s+|how\s+long\s+|iska\s+|uska\s+|total\s+|average\s+|approx\s+|kitna\s+|kitne\s+|kitni\s+)?(?:price|cost|rate|budget|kharcha|fees?|salary|fare|rent|kitna|kitne|kitni|battery(?:\s+life|\s+backup)?|camera(?:\s+quality)?|display|screen|sound|audio|ram|storage|processor|chip|performance|gaming|heating|build(?:\s+quality)?|design|mileage|range|speed|size|weight|timing|timings|time|duration|distance|location|address|route|weather|mausam|menu|recipe|ingredients?|calories|protein|reviews?|rating|specs?|features?|warranty|delivery|booking|steps?|tips?|deadline|meaning|matlab|fix|why|kyun|how|kaise|when|kab|where|kahan|kaunsa|kaunsi)(?:\s+(?:kya|hai|hain|hoga|hogi|kaisa|kaisi|kaise|lagega|lagegi|lagenge|aayega|aayegi|padega|padegi|milega|milegi|chalta|chalti|deti|deta|rahega|rahegi|batao|bataiye|in\s+india|india\s+mein|ka|ki|ke|lag|raha|rahi|rahe|mein|me|kitna|kitni|kitne))*\s*[?？!.]*\s*$/i;
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -95,11 +103,25 @@ function extractContentTokens(text: string): string[] {
   );
 }
 
+function extractActiveTopicLabel(history: HistoryItem[]): string {
+  const userTurns = history.filter((h) => h.role !== 'assistant' && h.content?.trim());
+  for (let i = userTurns.length - 1; i >= Math.max(0, userTurns.length - 4); i--) {
+    const cleaned = (userTurns[i].content || '').replace(/\[HEARD:\s*[^\]]*\]/gi, '').replace(/\s+/g, ' ').trim();
+    const tokens = extractContentTokens(cleaned);
+    if (tokens.length >= 2 || (cleaned.length >= 16 && tokens.length >= 1)) {
+      return cleaned.slice(0, 120);
+    }
+  }
+  return userTurns.length > 0 ? (userTurns[userTurns.length - 1].content || '').trim().slice(0, 100) : '';
+}
+
 function detectTopicShift(message: string, history: HistoryItem[]): boolean {
   const cleanHistory = history.filter((h) => h?.content?.trim());
   if (cleanHistory.length === 0) return false;
   const trimmed = message.trim();
-  if (!trimmed || ANAPHORIC_FOLLOWUP_RE.test(trimmed)) return false;
+  if (!trimmed) return false;
+  if (EXPLICIT_TOPIC_PIVOT_RE.test(trimmed)) return true;
+  if (IMPLICIT_ATTRIBUTE_FOLLOWUP_RE.test(trimmed) || ANAPHORIC_FOLLOWUP_RE.test(trimmed)) return false;
   if (trimmed.split(/\s+/).length <= 2) return false;
 
   const msgTokens = extractContentTokens(trimmed);
@@ -176,6 +198,27 @@ function isSilentMarkerText(raw: string): boolean {
   return (
     /^(?:\[|\()?\s*\d{1,2}:\d{2}(?::\d{2})?(?:\s*[-–]\s*\d{1,2}:\d{2}(?::\d{2})?)?\s*(?:\]|\))?[.!?।]*$/.test(s) ||
     /^(?:[[(<]?\s*(?:silent|silence|inaudible|unintelligible|no\s+speech|no\s+audio)\s*[\])>]?[.!?\s]*)+$/i.test(s)
+  );
+}
+
+function isPhantomAudioHallucination(raw: string): boolean {
+  const clean = raw
+    .toLowerCase()
+    .replace(/[\[\]()<>]/g, ' ')
+    .replace(/[.,!?;:।"'`~…—–-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return true;
+  if (
+    /\b(?:thanks?\s+(?:you\s+)?for\s+(?:watching|listening|joining|viewing)|thank\s+you\s+for\s+(?:watching|listening|joining|viewing)|please\s+(?:like\s+and\s+)?subscribe|like\s+and\s+subscribe|subtitles?\s+by|captions?\s+by|transcribed\s+by|translated\s+by|amara\.org|blank\s+audio|music\s+playing)\b/.test(
+      clean
+    )
+  ) {
+    return true;
+  }
+  if (/\b(?:pluto|jarvis|plooto|प्लूटो)\b/.test(clean)) return false;
+  return /^(?:thank\s*you(?:\s+(?:so\s+much|very\s+much|all|guys|everyone|friends))?|thanks(?:\s+(?:a\s+lot|so\s+much|very\s+much|guys|everyone))?|thx|many\s+thanks|dhanyavaad|dhanyawad|shukriya|bahut\s+shukriya|you\s*'?re\s+welcome|no\s+problem|my\s+pleasure|welcome|bye(?:\s+bye)?|good\s*bye|see\s+(?:you|ya)(?:\s+soon|\s+later)?|take\s+care|good\s*night|hmm+|hm+|mm+|uh+|um+|ah+|oh+|eh+|er+|ok|okay|okey|ach+a|haan|han|ji|yes|yeah|yep|nope|no|sorry|excuse\s+me|धन्यवाद|शुक्रिया)$/.test(
+    clean
   );
 }
 
@@ -276,7 +319,8 @@ function buildPromptContext(body: Record<string, unknown>) {
   const hasInlineAudio = Boolean(audioBase64);
   const fromVoice = Boolean(body.fromVoice) || hasInlineAudio;
 
-  const topicShifted = !hasInlineAudio && detectTopicShift(message, history);
+  const topicShifted = (!hasInlineAudio || message.trim().length > 0) && detectTopicShift(message, history);
+  const activeTopic = topicShifted ? '' : extractActiveTopicLabel(history);
   const standingRules = extractStandingUserRules(memories, memoryEnabled);
   const bannedWords = extractForbiddenWordsFromRules(standingRules, message);
   const languagePolicy = buildLanguagePolicy(languageMode);
@@ -290,11 +334,12 @@ function buildPromptContext(body: Record<string, unknown>) {
 
   const topicRule = topicShifted
     ? 'STRICT TOPIC PIVOT: Answer ONLY the latest request. Ignore unrelated earlier topics completely.'
-    : 'TOPIC LOCK: Prioritize the user’s LATEST message above all earlier turns. If the topic changed, pivot 100% cleanly and never mix in unrelated earlier topics.';
+    : `${activeTopic ? `ACTIVE TOPIC THREAD: "${activeTopic}". Resolve shorthand follow-ups ("price?", "battery?", "simple mein", "dusra option") directly against this topic. ` : ''}TOPIC LOCK: Prioritize the user’s LATEST message above all earlier turns. If the topic changed, pivot 100% cleanly and never mix in unrelated earlier topics.`;
 
   const rawSpeaker =
     body.speakerProfile && typeof body.speakerProfile === 'object'
       ? (body.speakerProfile as {
+          speakerId?: string;
           name?: string;
           relationship?: string;
           notes?: string;
@@ -302,8 +347,59 @@ function buildPromptContext(body: Record<string, unknown>) {
           confidence?: number | null;
           isGuest?: boolean;
           justLearned?: boolean;
+          pendingCandidateName?: string;
+          enrollmentStage?:
+            | 'ask_other_person'
+            | 'ask_other_person_name'
+            | 'invite_guest_speak'
+            | 'ask_name'
+            | 'ask_consent'
+            | 'consent_saved'
+            | 'consent_declined'
+            | 'confirm_identity';
+          interruptedContext?: {
+            speakerName?: string;
+            topicSummary?: string;
+            pausedText?: string;
+          };
         })
       : null;
+
+  const NON_NAME_WORKER = new Set([
+    'hi', 'hello', 'hey', 'namaste', 'fine', 'good', 'busy', 'ready', 'here', 'sorry', 'asking',
+    'trying', 'looking', 'going', 'coming', 'not', 'just', 'happy', 'sad', 'tired', 'ok', 'okay',
+    'main', 'mein', 'mai', 'hoon', 'hun', 'hu', 'hai', 'hain', 'he', 'ho', 'his', 'her', 'bol',
+    'raha', 'rahi', 'rahe', 'chahta', 'chahti', 'chahte', 'chahiye', 'le', 'lo', 'lena', 'lene',
+    'de', 'do', 'dena', 'dene', 'ja', 'jana', 'jaana', 'aa', 'aana', 'kar', 'karna', 'karo',
+    'dekh', 'sun', 'kha', 'khana', 'peena', 'baat', 'kaam', 'ghar', 'chai', 'yeh', 'woh', 'aaj',
+    'kal', 'abhi', 'kuch', 'nahi', 'haan', 'han', 'ji', 'yes', 'no', 'guest', 'unknown', 'koi',
+    'jo', 'jab', 'tab', 'jis', 'jiska', 'jiski', 'jiske', 'jaise', 'waise', 'aise', 'agar', 'lekin',
+    'kyunki', 'toh', 'unhe', 'inhe', 'unka', 'unki', 'unke', 'uh', 'um', 'hmm', 'hm', 'mm', 'ah', 'oh', 'eh', 'er', 'arre', 'arey', 'are', 'oye', 'yo',
+    'bro', 'dude', 'buddy', 'mate', 'boss', 'behen', 'assistant', 'null', 'none', 'bura',
+  ]);
+  const SAFE_SHORT_WORKER_NAMES = new Set(['om', 'al', 'ed', 'ty', 'li', 'lu', 'yu', 'wu', 'cy', 'aj', 'rj']);
+  const SAFE_WORKER_NAMES = new Set([
+    'nikita', 'sunita', 'kavita', 'geeta', 'gita', 'rita', 'sita', 'anita', 'sarita', 'mamta',
+    'sweta', 'shweta', 'ankita', 'tina', 'reena', 'meena', 'veena', 'seema', 'sapna', 'maya',
+    'elena', 'anna', 'krishna', 'roshni', 'rani', 'shivani', 'amit', 'sumit', 'rohit', 'mohit',
+    'rahul', 'karan', 'karthik', 'aarti', 'arti', 'kirti', 'kriti', 'preeti', 'priti', 'aditi',
+    'dipti', 'deepti', 'bharti', 'jyoti', 'swati', 'shruti', 'shanti', 'parvati', 'divakar', 'sagar',
+  ]);
+  const isValidWorkerName = (cand?: string | null): boolean => {
+    if (!cand || typeof cand !== 'string') return false;
+    const cleaned = cand.replace(/\b(?:ji|here|speaking|hoon|hun|hai)\b/gi, '').trim();
+    if (!cleaned || cleaned.length < 2 || cleaned.length > 30) return false;
+    const parts = cleaned.split(/\s+/).filter(Boolean);
+    if (parts.length === 0 || parts.length > 2) return false;
+    return parts.every((w) => {
+      const lw = w.toLowerCase();
+      if (lw.length < 2 || NON_NAME_WORKER.has(lw)) return false;
+      if (lw.length === 2 && !SAFE_SHORT_WORKER_NAMES.has(lw)) return false;
+      if (SAFE_WORKER_NAMES.has(lw)) return true;
+      if (lw.length >= 4 && /(?:ta|ti|te|na|ne|ni|unga|ungi|enge|ega|egi|kar|ing)$/i.test(lw)) return false;
+      return true;
+    });
+  };
 
   const introMatch = (() => {
     const raw = message.trim();
@@ -319,13 +415,12 @@ function buildPromptContext(body: Record<string, unknown>) {
       ? 'friend'
       : 'guest';
     const m =
-      raw.match(/\b(?:my\s+name\s+is|mera\s+naam|mere\s+naam|naam)\s+([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s'-]{1,28}?)(?:\s+(?:hai|he|hoon|hun|and|bol|kya|what|how|please)\b|[.,!?]|$)/i) ||
-      raw.match(/\b(?:main|mein|me)\s+([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s'-]{1,24}?)\s+(?:bol\s+rah[aei]|baat\s+kar\s+rah[aei]|hoon|hun)\b/i) ||
-      raw.match(/\b(?:this\s+is|it'?s|i\s+am|i'?m|call\s+me)\s+(?:(?:his|her|their|[a-zA-Z]+(?:'s)?)\s+(?:wife|husband|friend|brother|sister|mom|dad)\s+)?([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s'-]{1,24}?)(?:\s+(?:here|speaking|talking|and|wife|husband|friend|what|how|please|kya|aaj)\b|[.,!?]|$)/i);
+      raw.match(/\b(?:my\s+name\s+is|mera\s+naam|mere\s+naam|naam\s+hai|naam)\s+([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s'-]{1,28}?)(?:\s+(?:hai|he|hoon|hun|and|bol|kya|what|how|please)\b|[.,!?]|$)/i) ||
+      raw.match(/\b(?:main|mein|me)\s+([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s'-]{1,24}?)\s+(?:bol\s+rah[aei]|baat\s+kar\s+rah[aei])\b/i) ||
+      raw.match(/\b(?:this\s+is|it'?s|i\s+am|i'?m|call\s+me)\s+(?:(?:his|her|their|my|[a-zA-Z]+(?:'s)?)\s+(?:wife|husband|friend|brother|sister|mom|dad)\s+)?([a-zA-Z\u0900-\u097F][a-zA-Z\u0900-\u097F\s'-]{1,24}?)(?:\s+(?:here|speaking|talking|and|wife|husband|friend|what|how|please|kya|aaj)\b|[.,!?]|$)/i);
     if (!m?.[1]) return null;
     const cleaned = m[1].replace(/\b(?:ji|here|speaking|hoon|hun|hai)\b/gi, '').trim();
-    if (!cleaned || cleaned.length < 2 || cleaned.split(/\s+/).length > 2) return null;
-    if (/^(hi|hello|hey|fine|good|busy|ready|here|sorry|asking|trying|not|just|happy|sad|tired|ok|okay|main|mein|his|her)$/i.test(cleaned.split(/\s+/)[0])) return null;
+    if (!isValidWorkerName(cleaned)) return null;
     if (cleaned.toLowerCase() === operatorName.toLowerCase()) return null;
     return {
       name: cleaned.split(/\s+/).map((p) => p.charAt(0).toUpperCase() + p.slice(1).toLowerCase()).join(' '),
@@ -333,38 +428,108 @@ function buildPromptContext(body: Record<string, unknown>) {
     };
   })();
 
-  const nonOwnerName =
-    introMatch?.name ||
-    (rawSpeaker && !rawSpeaker.isPrimary && !rawSpeaker.isGuest ? String(rawSpeaker.name || '').trim().slice(0, 60) : '');
+  const enrollmentStage = rawSpeaker?.enrollmentStage;
+  const resumeNote =
+    rawSpeaker?.interruptedContext?.topicSummary || rawSpeaker?.interruptedContext?.pausedText
+      ? ` INTERRUPTED CONTEXT: You were interrupted while saying: "${String(
+          rawSpeaker.interruptedContext.pausedText || rawSpeaker.interruptedContext.topicSummary
+        ).slice(0, 180)}". Offer to resume that topic naturally after handling the interruption.`
+      : '';
+
+  const rawSafeNonOwner =
+    rawSpeaker && !rawSpeaker.isPrimary && !rawSpeaker.isGuest
+      ? String(rawSpeaker.name || '').trim().slice(0, 60)
+      : '';
+  const nonOwnerName = introMatch?.name || (isValidWorkerName(rawSafeNonOwner) ? rawSafeNonOwner : '');
   const nonOwnerRel =
     introMatch?.relationship ||
     (rawSpeaker && !rawSpeaker.isPrimary ? String(rawSpeaker.relationship || 'guest').trim().slice(0, 24) : 'guest');
-  const isNonOwner = Boolean(nonOwnerName) && nonOwnerName.toLowerCase() !== operatorName.toLowerCase();
+  const isNonOwner =
+    Boolean(nonOwnerName) &&
+    nonOwnerName.toLowerCase() !== operatorName.toLowerCase() &&
+    enrollmentStage !== 'ask_other_person' &&
+    enrollmentStage !== 'ask_other_person_name';
 
   const speakerBlock = (() => {
+    if (enrollmentStage === 'ask_other_person') {
+      const askLine =
+        languageMode === 'english'
+          ? `Hey ${operatorName}, I heard another voice — is anyone else with you who wants to talk to me?`
+          : `Hey ${operatorName}, mujhe kisi aur ki awaaz sunai di — kya aapke saath koi aur hain jo mujhse baat karna chahte hain?`;
+      return `\nACTIVE SPEAKER (CRITICAL — OTHER VOICE DETECTED, OVERRIDES NORMAL GREETING): You JUST heard a second human voice while talking with ${operatorName}. Regardless of what the user said ("hello", a question, etc.), your ONLY response right now MUST ask ${operatorName}: "${askLine}". Do NOT give a generic greeting, do NOT guess a name, and do NOT address the background voice as a guest name.${resumeNote}\n`;
+    }
+    if (enrollmentStage === 'ask_other_person_name') {
+      const askNameLine =
+        languageMode === 'english'
+          ? `Awesome, ${operatorName}! What's their name?`
+          : `Badhiya, ${operatorName}! Unka naam kya hai?`;
+      return `\nACTIVE SPEAKER (ASKING GUEST NAME): Ask warmly: "${askNameLine}".\n`;
+    }
+    if (enrollmentStage === 'invite_guest_speak' && nonOwnerName) {
+      const inviteLine =
+        languageMode === 'english'
+          ? `Hi ${nonOwnerName}! Go ahead and speak — I'm listening.`
+          : `Hello ${nonOwnerName}! Boliye, main sun raha hoon.`;
+      return `\nACTIVE SPEAKER (INVITING NEW PERSON): Welcome ${nonOwnerName} (${nonOwnerRel}) and say: "${inviteLine}". NEVER call them "${operatorName}".\n`;
+    }
+    if (enrollmentStage === 'confirm_identity' && rawSpeaker?.pendingCandidateName) {
+      const cand = String(rawSpeaker.pendingCandidateName).trim().slice(0, 60);
+      const askLine =
+        languageMode === 'english'
+          ? `Hey ${operatorName}, I heard someone who sounds like ${cand} — is anyone else with you who wants to talk to me?`
+          : `Hey ${operatorName}, mujhe ${cand} jaisi awaaz sunai di — kya aapke saath koi aur hain jo mujhse baat karna chahte hain?`;
+      return `\nACTIVE SPEAKER (UNCERTAIN MATCH): Ask politely: "${askLine}". Keep private memories confidential until confirmed.${resumeNote}\n`;
+    }
+    if (enrollmentStage === 'ask_consent' && nonOwnerName) {
+      const askConsent =
+        languageMode === 'english'
+          ? `Nice to meet you, ${nonOwnerName}. Would you like me to remember your voice for future conversations?`
+          : `Aapse milkar achha laga, ${nonOwnerName}! Kya main future conversations ke liye aapki awaaz yaad rakh loon?`;
+      return `\nACTIVE SPEAKER (CONSENT ENROLLMENT): Speaking with ${nonOwnerName} (${operatorName}'s ${nonOwnerRel}), NOT ${operatorName}. Greet warmly and explicitly ask permission to remember their voice ("${askConsent}"). Do NOT claim it is already saved.${resumeNote}\n`;
+    }
+    if (enrollmentStage === 'consent_saved' && nonOwnerName) {
+      const confirmSaved =
+        languageMode === 'english'
+          ? `Wonderful! I'll remember your voice, ${nonOwnerName}.`
+          : `Bahut badhiya! Main aapki awaaz yaad rakhunga, ${nonOwnerName}.`;
+      return `\nACTIVE SPEAKER (ENROLLED WITH CONSENT — MUST SAY NAME): ${nonOwnerName}'s encrypted voiceprint is already saved. Do NOT call save_memory and do NOT call them "${operatorName}". Explicitly address "${nonOwnerName}" by name and confirm warmly ("${confirmSaved}"), then ask how you can help.${resumeNote}\n`;
+    }
+    if (enrollmentStage === 'consent_declined' && nonOwnerName) {
+      return `\nACTIVE SPEAKER (CONSENT DECLINED): ${nonOwnerName} declined saving their voiceprint. Respect this warmly, confirm nothing was saved, keep calling them ${nonOwnerName} this session.${resumeNote}\n`;
+    }
     if (isNonOwner) {
       const spNotes = rawSpeaker && !rawSpeaker.isPrimary ? String(rawSpeaker.notes || '').trim().slice(0, 240) : '';
-      return `\nACTIVE SPEAKER (CRITICAL — DIFFERENT PERSON): You are speaking directly with ${nonOwnerName} (${operatorName}'s ${nonOwnerRel}), NOT ${operatorName}! NEVER call this person "${operatorName}". Greet ${nonOwnerName} warmly by name${rawSpeaker?.justLearned || introMatch ? ', confirm you will remember their voice/name,' : ''} and directly answer what ${nonOwnerName} asked.${spNotes ? ` Notes: ${spNotes}` : ''} Prefix any save_memory call for them with "[${nonOwnerName} (${nonOwnerRel})] ".\n`;
+      return `\nACTIVE SPEAKER (CRITICAL — DIFFERENT PERSON): You are speaking directly with ${nonOwnerName} (${operatorName}'s ${nonOwnerRel}), NOT ${operatorName}! NEVER call this person "${operatorName}". Greet ${nonOwnerName} warmly by name and directly answer what ${nonOwnerName} asked.${spNotes ? ` Notes: ${spNotes}` : ''} Prefix any save_memory call for them with "[${nonOwnerName} (${nonOwnerRel})] ".${resumeNote}\n`;
     }
     if (!rawSpeaker) return '';
     const spName = String(rawSpeaker.name || 'Guest').trim().slice(0, 60);
     const spNotes = String(rawSpeaker.notes || '').trim().slice(0, 240);
-    if (rawSpeaker.isGuest) {
+    if (rawSpeaker.isGuest || enrollmentStage === 'ask_name') {
       const greetLine =
         languageMode === 'english'
-          ? 'Hello! I am PLUTO — may I know who is speaking?'
-          : 'Namaste! Main PLUTO hoon — aap kaun bol rahe hain?';
-      return `\nACTIVE SPEAKER (VOICE RECOGNIZED): Unrecognized voice — NOT ${operatorName}. Greet warmly and politely ask who is speaking (say: "${greetLine}"). Keep ${operatorName}'s private memories confidential until they introduce themselves.\n`;
+          ? "Hello! Who's calling? May I know your name?"
+          : 'Namaste! Main PLUTO hoon — kaun bol raha hai? Kya main aapka naam jaan sakta hoon?';
+      return `\nACTIVE SPEAKER (UNRECOGNIZED VOICE): Unknown speaker — NOT ${operatorName}. Greet warmly and politely ask who is speaking (say: "${greetLine}"). Keep ${operatorName}'s private memories confidential until they introduce themselves.${resumeNote}\n`;
     }
     if (rawSpeaker.isPrimary) {
-      return `\nACTIVE SPEAKER (VOICE RECOGNIZED): ${spName} (Primary Owner).${spNotes ? ` Notes: ${spNotes}` : ''}\n`;
+      return `\nACTIVE SPEAKER (VOICE RECOGNIZED): ${spName} (Primary Owner).${spNotes ? ` Notes: ${spNotes}` : ''}${resumeNote}\n`;
     }
     return '';
   })();
 
+  const isIdentityUnconfirmed =
+    !isNonOwner &&
+    enrollmentStage !== 'ask_other_person' &&
+    enrollmentStage !== 'ask_other_person_name' &&
+    (enrollmentStage === 'confirm_identity' ||
+      enrollmentStage === 'ask_name' ||
+      Boolean(rawSpeaker?.isGuest));
+
   const systemInstruction = `You are PLUTO, ${
     isNonOwner
       ? `a sharp, warm, trusted personal AI companion (Account owner: ${operatorName}; CURRENTLY talking with ${nonOwnerName}, NOT ${operatorName})`
+      : isIdentityUnconfirmed
+      ? `a sharp, warm, trusted personal AI companion (Account owner: ${operatorName}; CURRENTLY talking with an UNCONFIRMED caller — NEVER call them ${operatorName})`
       : `${operatorName}'s sharp, warm, trusted close friend and expert personal AI companion`
   }.
 ${speakerBlock}${standingBlock}
@@ -390,7 +555,7 @@ ${speakerBlock}${standingBlock}
     userParts.push({
       text: message.trim()
         ? message
-        : 'Listen carefully. If silent, noise, or unintelligible, output ONLY "[SILENT]" (never output timestamps like "00:00"). Otherwise write "[HEARD: <short verbatim words>]" followed by a newline, then answer ONLY that spoken topic concisely.',
+        : 'Listen ONLY to the attached audio clip (ignore chat history when deciding if anyone spoke). If silent, hum, breathing, clicks, or noise, output ONLY "[SILENT]" (never output timestamps like "00:00", NEVER copy earlier messages from history, and NEVER hallucinate "Thank you", "Thanks for watching", "Dhanyavaad", "Shukriya", or "Bye"). Otherwise write "[HEARD: <short verbatim words inside this audio>]" followed by a newline, then answer ONLY that spoken topic concisely. Never say "thank you bolne ki kya zaroorat hai" unless the user unmistakably thanked you.',
     });
   } else {
     userParts.push({ text: message });
@@ -403,6 +568,18 @@ ${speakerBlock}${standingBlock}
     systemInstruction,
     contents,
     bannedWords,
+    recentUserNorms: history
+      .filter((h) => h.role !== 'assistant' && h.content?.trim())
+      .slice(-3)
+      .map((h) =>
+        String(h.content || '')
+          .replace(/\[HEARD:\s*[^\]]*\]/gi, '')
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+      )
+      .filter((s) => s.length >= 10),
     tools: [{ functionDeclarations: [SAVE_MEMORY_DECL, CREATE_TASK_DECL, SET_TIMER_DECL, DISPATCH_COMPUTER_DECL] }],
   };
 }
@@ -534,7 +711,21 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
                       isSilent = true;
                     } else if (m?.[1]) {
                       const heard = m[1].trim();
-                      if (isSilentMarkerText(heard)) {
+                      const heardNorm = heard
+                        .toLowerCase()
+                        .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+                        .replace(/\s+/g, ' ')
+                        .trim();
+                      const isRepeatedHistory =
+                        ctx.hasInlineAudio &&
+                        !ctx.message.trim() &&
+                        heardNorm.length >= 10 &&
+                        ctx.recentUserNorms.includes(heardNorm);
+                      if (
+                        isSilentMarkerText(heard) ||
+                        (ctx.hasInlineAudio && !ctx.message.trim() && isPhantomAudioHallucination(heard)) ||
+                        isRepeatedHistory
+                      ) {
                         isSilent = true;
                       } else if (isStopVoiceIntent(heard)) {
                         isSilent = true;

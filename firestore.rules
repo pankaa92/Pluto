@@ -44,7 +44,8 @@ service cloud.firestore {
           'brainMode', 'onlineModel', 'localEndpoint', 'localModel',
           'thinkingLevel', 'groundingEnabled', 'languageMode', 'voiceName', 'voiceStyle',
           'voiceRate', 'autoSpeak', 'wakeWordEnabled', 'requireCommandApproval',
-          'memoryEnabled', 'memoryAutoCapture', 'proactiveMode'
+          'memoryEnabled', 'memoryAutoCapture', 'proactiveMode',
+          'voiceHighThreshold', 'voiceMediumThreshold'
         ])
         && s.brainMode in ['hybrid', 'online', 'local']
         && s.onlineModel is string && s.onlineModel.size() > 0 && s.onlineModel.size() <= 80
@@ -61,7 +62,9 @@ service cloud.firestore {
         && s.requireCommandApproval is bool
         && (!('memoryEnabled' in s) || s.memoryEnabled is bool)
         && s.memoryAutoCapture is bool
-        && (!('proactiveMode' in s) || s.proactiveMode is bool);
+        && (!('proactiveMode' in s) || s.proactiveMode is bool)
+        && (!('voiceHighThreshold' in s) || ((s.voiceHighThreshold is number) && s.voiceHighThreshold >= 0.45 && s.voiceHighThreshold <= 0.9))
+        && (!('voiceMediumThreshold' in s) || ((s.voiceMediumThreshold is number) && s.voiceMediumThreshold >= 0.25 && s.voiceMediumThreshold <= 0.75));
     }
 
     function isValidUserProfile(data, userId) {
@@ -199,14 +202,18 @@ service cloud.firestore {
 
     function isValidVoiceProfile(data) {
       return data.keys().hasAll(['ownerId', 'name', 'relationship', 'notes', 'fingerprintJson', 'sampleCount', 'isPrimary', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'name', 'relationship', 'notes', 'fingerprintJson', 'sampleCount', 'isPrimary', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'speakerId', 'name', 'relationship', 'notes', 'fingerprintJson', 'sampleCount', 'isPrimary', 'consentStatus', 'enrolledAt', 'lastRecognizedAt', 'createdAt', 'updatedAt'])
         && data.ownerId == request.auth.uid
+        && (!('speakerId' in data) || (data.speakerId is string && data.speakerId.size() > 0 && data.speakerId.size() <= 80))
         && data.name is string && data.name.size() > 0 && data.name.size() <= 80
         && data.relationship in ['self', 'wife', 'husband', 'family', 'friend', 'guest']
         && data.notes is string && data.notes.size() <= 400
         && data.fingerprintJson is string && data.fingerprintJson.size() >= 2 && data.fingerprintJson.size() <= 4000
         && data.sampleCount is int && data.sampleCount >= 1 && data.sampleCount <= 50
         && data.isPrimary is bool
+        && (!('consentStatus' in data) || (data.consentStatus in ['granted', 'pending', 'revoked']))
+        && (!('enrolledAt' in data) || (data.enrolledAt is string && data.enrolledAt.size() <= 64))
+        && (!('lastRecognizedAt' in data) || (data.lastRecognizedAt is string && data.lastRecognizedAt.size() <= 64))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -399,7 +406,7 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'relationship', 'notes', 'fingerprintJson', 'sampleCount', 'isPrimary', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['speakerId', 'name', 'relationship', 'notes', 'fingerprintJson', 'sampleCount', 'isPrimary', 'consentStatus', 'enrolledAt', 'lastRecognizedAt', 'updatedAt']);
       allow delete: if isValidId(profileId) && isSignedIn() && existing().ownerId == request.auth.uid;
     }
   }

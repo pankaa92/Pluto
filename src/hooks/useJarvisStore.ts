@@ -35,19 +35,26 @@ import {
   tryZeroTokenMemoryOrCacheRecall,
 } from '../lib/plutoMemoryEngine';
 import {
+  encodeGuiTaskPayload,
   extractBrowserLaunchLink,
   isBasicSafeCommand,
+  parseGuiTaskPayload,
   parseVoiceApprovalIntent,
+  type ParsedGuiTaskPayload,
 } from '../lib/commandPolicy';
 import {
   executeOnDesktopAgent,
   getDesktopAgentState,
+  showDesktopOverlay,
 } from '../lib/desktopAgentBridge';
 import {
   formatRelationshipLabel,
+  generateSpeakerId,
+  isLikelyValidPersonName,
   loadVoiceProfilesCache,
   saveVoiceProfilesCache,
 } from '../lib/voiceIdentity';
+import { decryptFingerprint, encryptFingerprint } from '../lib/voiceCrypto';
 import {
   DEFAULT_JARVIS_SETTINGS,
   LIMITS,
@@ -67,6 +74,7 @@ import {
   type TaskStatus,
   type UserProfile,
   type VisionLog,
+  type VoiceConsentStatus,
   type VoiceProfile,
   type VoiceRelationship,
 } from '../types/jarvis';
@@ -413,6 +421,7 @@ export function useJarvisStore() {
       (err) => handleFirestoreError(err, OperationType.LIST, 'appPermissions')
     );
 
+    let voiceSnapshotActive = true;
     const unsubVoiceProfiles = onSnapshot(
       query(
         collection(db, 'voiceProfiles'),
@@ -420,18 +429,37 @@ export function useJarvisStore() {
         orderBy('updatedAt', 'desc'),
         limit(20)
       ),
-      (snap) => {
-        const items = snap.docs.map((d) => ({
+      async (snap) => {
+        const rawItems = snap.docs.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<VoiceProfile, 'id'>),
         }));
-        setVoiceProfiles(items);
-        saveVoiceProfilesCache(items);
+        // Keep localStorage cache encrypted (raw envelopes from Firestore)
+        saveVoiceProfilesCache(rawItems);
+        // Decrypt voice embeddings in memory for low-latency local matching
+        const decryptedItems = await Promise.all(
+          rawItems.map(async (item) => {
+            const plain = await decryptFingerprint(item.fingerprintJson, uid);
+            return {
+              ...item,
+              consentStatus: item.consentStatus ?? 'granted',
+              fingerprintJson: plain || item.fingerprintJson,
+            };
+          })
+        );
+        // Filter out any corrupted non-name guest profiles (e.g. "Chahta", "Le Rahe") while keeping primary owner profiles intact
+        const cleanItems = decryptedItems.filter(
+          (item) => item.isPrimary || isLikelyValidPersonName(item.name)
+        );
+        if (voiceSnapshotActive) {
+          setVoiceProfiles(cleanItems);
+        }
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'voiceProfiles')
     );
 
     return () => {
+      voiceSnapshotActive = false;
       unsubConversations();
       unsubMemories();
       unsubTasks();
@@ -648,26 +676,64 @@ export function useJarvisStore() {
         if (status === 'in_progress' && getDesktopAgentState().paired) {
           const target = tasks.find((t) => t.id === id);
           if (target && target.actionType === 'desktop_command' && target.commandPayload) {
-            const appNameFromTitle = target.title.includes(':')
-              ? target.title.split(':')[0].trim()
-              : 'Desktop Utility';
-            const link = extractBrowserLaunchLink(appNameFromTitle, target.commandPayload);
-            const execRes = await executeOnDesktopAgent({
-              appName: appNameFromTitle,
-              command: target.commandPayload,
-              launchUrl: link?.uri,
-            });
-            if (execRes.executed) {
-              await updateDoc(doc(db, 'tasks', id), {
-                status: 'completed',
-                updatedAt: serverTimestamp(),
+            const guiSpec = parseGuiTaskPayload(target.commandPayload);
+            if (guiSpec) {
+              const execRes = await executeOnDesktopAgent({
+                appName: 'Desktop GUI',
+                command: target.title,
+                actionKind: guiSpec.actionKind,
+                gui: guiSpec.gui,
+                approved: true,
               });
-              await logActivity(
-                'automation',
-                'Executed on Laptop Agent',
-                execRes.detail || target.title,
-                'success'
-              );
+              if (execRes.executed) {
+                await updateDoc(doc(db, 'tasks', id), {
+                  status: 'completed',
+                  updatedAt: serverTimestamp(),
+                });
+                await logActivity(
+                  'automation',
+                  'Executed GUI Control on Laptop',
+                  execRes.detail || target.title,
+                  'success'
+                );
+              } else {
+                await updateDoc(doc(db, 'tasks', id), {
+                  status: execRes.takeover || execRes.killed ? 'awaiting_approval' : 'rejected',
+                  updatedAt: serverTimestamp(),
+                });
+                await logActivity(
+                  'automation',
+                  execRes.takeover
+                    ? 'Paused — Mouse Takeover'
+                    : execRes.killed
+                    ? 'Paused — Kill Switch Active'
+                    : 'GUI Control Failed',
+                  execRes.error || target.title,
+                  'warning'
+                );
+              }
+            } else {
+              const appNameFromTitle = target.title.includes(':')
+                ? target.title.split(':')[0].trim()
+                : 'Desktop Utility';
+              const link = extractBrowserLaunchLink(appNameFromTitle, target.commandPayload);
+              const execRes = await executeOnDesktopAgent({
+                appName: appNameFromTitle,
+                command: target.commandPayload,
+                launchUrl: link?.uri,
+              });
+              if (execRes.executed) {
+                await updateDoc(doc(db, 'tasks', id), {
+                  status: 'completed',
+                  updatedAt: serverTimestamp(),
+                });
+                await logActivity(
+                  'automation',
+                  'Executed on Laptop Agent',
+                  execRes.detail || target.title,
+                  'success'
+                );
+              }
             }
           }
         }
@@ -904,37 +970,64 @@ export function useJarvisStore() {
   const saveVoiceProfile = useCallback(
     async (input: {
       id?: string;
+      speakerId?: string;
       name: string;
       relationship: VoiceRelationship;
       notes: string;
       fingerprintJson: string;
       sampleCount: number;
       isPrimary: boolean;
-    }) => {
-      if (!user) return;
+      consentStatus?: VoiceConsentStatus;
+      enrolledAt?: string;
+      lastRecognizedAt?: string;
+    }): Promise<string | undefined> => {
+      if (!user) return undefined;
       const safeName = clamp(input.name, LIMITS.VOICE_NAME);
       const safeNotes = clamp(input.notes || '', LIMITS.VOICE_NOTES);
-      const safeFp = (input.fingerprintJson || '').trim().slice(0, LIMITS.VOICE_FINGERPRINT);
-      if (!safeName || safeFp.length < 10) return;
+      const rawFp = (input.fingerprintJson || '').trim();
+      if (!safeName || rawFp.length < 10) return undefined;
+      if (!input.isPrimary && !isLikelyValidPersonName(safeName)) {
+        return undefined;
+      }
+      // Encrypt acoustic embedding before persisting to Firestore
+      const encryptedFp = (await encryptFingerprint(rawFp, user.uid)).slice(
+        0,
+        LIMITS.VOICE_FINGERPRINT
+      );
       const sampleCount = Math.max(1, Math.min(50, Math.round(input.sampleCount || 1)));
+      const nowIso = new Date().toISOString().slice(0, LIMITS.VOICE_DATE);
+      const existing = input.id ? voiceProfiles.find((p) => p.id === input.id) : undefined;
+      const speakerId = clamp(
+        input.speakerId || existing?.speakerId || generateSpeakerId(safeName),
+        LIMITS.VOICE_SPEAKER_ID
+      );
+      const consentStatus: VoiceConsentStatus = input.consentStatus ?? existing?.consentStatus ?? 'granted';
+      const enrolledAt = (input.enrolledAt || existing?.enrolledAt || nowIso).slice(0, LIMITS.VOICE_DATE);
+      const lastRecognizedAt = (input.lastRecognizedAt || nowIso).slice(0, LIMITS.VOICE_DATE);
       const payload = {
+        speakerId,
         name: safeName,
         relationship: input.relationship,
         notes: safeNotes,
-        fingerprintJson: safeFp,
+        fingerprintJson: encryptedFp,
         sampleCount,
         isPrimary: Boolean(input.isPrimary),
+        consentStatus,
+        enrolledAt,
+        lastRecognizedAt,
         updatedAt: serverTimestamp(),
       };
       try {
         if (input.id) {
           await updateDoc(doc(db, 'voiceProfiles', input.id), payload);
+          return input.id;
         } else {
-          await addDoc(collection(db, 'voiceProfiles'), {
+          const ref = await addDoc(collection(db, 'voiceProfiles'), {
             ownerId: user.uid,
             ...payload,
             createdAt: serverTimestamp(),
           });
+          return ref.id;
         }
       } catch (err) {
         handleFirestoreError(
@@ -942,6 +1035,71 @@ export function useJarvisStore() {
           input.id ? OperationType.UPDATE : OperationType.CREATE,
           input.id ? `voiceProfiles/${input.id}` : 'voiceProfiles'
         );
+        return undefined;
+      }
+    },
+    [user, voiceProfiles]
+  );
+
+  const renameVoiceProfile = useCallback(
+    async (id: string, name: string, relationship?: VoiceRelationship, notes?: string) => {
+      if (!user) return;
+      const safeName = clamp(name, LIMITS.VOICE_NAME);
+      if (!safeName) return;
+      const patch: Record<string, unknown> = {
+        name: safeName,
+        updatedAt: serverTimestamp(),
+      };
+      if (relationship) patch.relationship = relationship;
+      if (typeof notes === 'string') patch.notes = clamp(notes, LIMITS.VOICE_NOTES);
+      try {
+        await updateDoc(doc(db, 'voiceProfiles', id), patch);
+        setActiveSpeaker((prev) =>
+          prev?.profileId === id
+            ? {
+                ...prev,
+                name: safeName,
+                relationship: relationship || prev.relationship,
+                notes: typeof notes === 'string' ? clamp(notes, LIMITS.VOICE_NOTES) : prev.notes,
+              }
+            : prev
+        );
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `voiceProfiles/${id}`);
+      }
+    },
+    [user]
+  );
+
+  const setVoiceConsent = useCallback(
+    async (id: string, consentStatus: VoiceConsentStatus) => {
+      if (!user) return;
+      try {
+        await updateDoc(doc(db, 'voiceProfiles', id), {
+          consentStatus,
+          updatedAt: serverTimestamp(),
+        });
+        if (consentStatus === 'revoked') {
+          setActiveSpeaker((prev) => (prev?.profileId === id ? null : prev));
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `voiceProfiles/${id}`);
+      }
+    },
+    [user]
+  );
+
+  const touchVoiceLastRecognized = useCallback(
+    async (id: string) => {
+      if (!user) return;
+      const nowIso = new Date().toISOString().slice(0, LIMITS.VOICE_DATE);
+      try {
+        await updateDoc(doc(db, 'voiceProfiles', id), {
+          lastRecognizedAt: nowIso,
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // Best-effort metadata update; never block voice interaction
       }
     },
     [user]
@@ -1163,6 +1321,104 @@ export function useJarvisStore() {
               : launchLink && status === 'completed'
               ? 'link_ready'
               : status,
+          });
+        } else if (act.tool === 'desktop_gui_action') {
+          const validActions = [
+            'gui_move',
+            'gui_click',
+            'gui_type',
+            'gui_hotkey',
+            'gui_scroll',
+          ] as const;
+          const rawAction = String(args.action || 'gui_click');
+          const actionKind = (
+            validActions.includes(rawAction as (typeof validActions)[number])
+              ? rawAction
+              : 'gui_click'
+          ) as ParsedGuiTaskPayload['actionKind'];
+          const gui: ParsedGuiTaskPayload['gui'] = {
+            ...(typeof args.x === 'number' ? { x: Math.round(args.x) } : {}),
+            ...(typeof args.y === 'number' ? { y: Math.round(args.y) } : {}),
+            ...(args.button === 'right' || args.button === 'middle' || args.button === 'left'
+              ? { button: args.button }
+              : {}),
+            ...(args.doubleClick ? { doubleClick: true } : {}),
+            ...(typeof args.text === 'string' ? { text: args.text.slice(0, 500) } : {}),
+            ...(Array.isArray(args.keys)
+              ? { keys: args.keys.map((k) => String(k).trim()).filter(Boolean).slice(0, 4) }
+              : {}),
+            ...(typeof args.deltaX === 'number' ? { deltaX: Math.round(args.deltaX) } : {}),
+            ...(typeof args.deltaY === 'number' ? { deltaY: Math.round(args.deltaY) } : {}),
+          };
+          const summary =
+            actionKind === 'gui_click'
+              ? `Click (${gui.button || 'left'}) at (${gui.x ?? 0}, ${gui.y ?? 0})`
+              : actionKind === 'gui_move'
+              ? `Move cursor to (${gui.x ?? 0}, ${gui.y ?? 0})`
+              : actionKind === 'gui_type'
+              ? `Type "${(gui.text || '').slice(0, 40)}"`
+              : actionKind === 'gui_hotkey'
+              ? `Press hotkey ${(gui.keys || []).join('+')}`
+              : `Scroll (${gui.deltaX ?? 0}, ${gui.deltaY ?? 0})`;
+
+          // ALWAYS gate GUI input actions behind awaiting_approval
+          await createTask({
+            title: `Desktop GUI: ${summary}`.slice(0, LIMITS.TASK_TITLE),
+            description: String(
+              args.reason ||
+                'Approval required before PLUTO moves your cursor or sends keyboard input.'
+            ),
+            status: 'awaiting_approval',
+            priority: 'high',
+            targetPlatform: 'desktop',
+            actionType: 'desktop_command',
+            commandPayload: encodeGuiTaskPayload({ actionKind, gui }),
+            steps: [
+              `Action: ${summary}`,
+              'Safety: Press Esc twice or move your mouse anytime to take over.',
+            ],
+          });
+
+          await logActivity(
+            'automation',
+            'GUI Control Awaiting Approval',
+            summary,
+            'info'
+          );
+
+          results.push({
+            tool: 'desktop_gui_action',
+            summary,
+            status: 'awaiting_approval',
+          });
+        } else if (act.tool === 'highlight_screen_region') {
+          const x = typeof args.x === 'number' ? Math.round(args.x) : 120;
+          const y = typeof args.y === 'number' ? Math.round(args.y) : 120;
+          const width = typeof args.width === 'number' ? Math.round(args.width) : 180;
+          const height = typeof args.height === 'number' ? Math.round(args.height) : 56;
+          const label = String(args.label || 'Look here').slice(0, 120);
+          const color = typeof args.color === 'string' ? args.color : '#00D9FF';
+          const durationMs = typeof args.durationMs === 'number' ? Math.round(args.durationMs) : 5000;
+
+          const overlayRes = await showDesktopOverlay({
+            x,
+            y,
+            width,
+            height,
+            label,
+            color,
+            durationMs,
+          });
+          await logActivity(
+            'automation',
+            'Screen Highlight Shown',
+            `${label} (${x}, ${y})`,
+            'success'
+          );
+          results.push({
+            tool: 'highlight_screen_region',
+            summary: `Highlighted "${label}" at (${x}, ${y})`,
+            status: overlayRes.ok ? overlayRes.mode || 'overlay_shown' : 'web_overlay_only',
           });
         } else if (act.tool === 'approve_pending_command') {
           const awaiting = tasks.filter((t) => t.status === 'awaiting_approval');
@@ -1760,6 +2016,7 @@ export function useJarvisStore() {
         userName: operatorName,
         speakerProfile: effectiveSpeaker
           ? {
+              speakerId: effectiveSpeaker.speakerId,
               name: effectiveSpeaker.name,
               relationship: effectiveSpeaker.relationship,
               notes: effectiveSpeaker.notes || '',
@@ -1767,6 +2024,9 @@ export function useJarvisStore() {
               confidence: effectiveSpeaker.confidence ?? null,
               isGuest: Boolean(effectiveSpeaker.isGuest),
               justLearned: Boolean(effectiveSpeaker.justLearned),
+              pendingCandidateName: effectiveSpeaker.pendingCandidateName,
+              enrollmentStage: effectiveSpeaker.enrollmentStage,
+              interruptedContext: effectiveSpeaker.interruptedContext,
             }
           : null,
         desktopAgentOnline: desktopAgentSnap.paired,
@@ -2226,6 +2486,9 @@ export function useJarvisStore() {
     updateAppPermission,
     deleteAppPermission,
     saveVoiceProfile,
+    renameVoiceProfile,
+    setVoiceConsent,
+    touchVoiceLastRecognized,
     deleteVoiceProfile,
     logActivity,
     markActivityRead,

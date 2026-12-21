@@ -78,6 +78,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const voiceToneColor =
     coreState === 'listening'
       ? '#22C55E'
+      : coreState === 'identifying'
+      ? '#F59E0B'
+      : coreState === 'interrupted'
+      ? '#FB7185'
       : coreState === 'speaking'
       ? '#75ECFF'
       : coreState === 'thinking'
@@ -162,6 +166,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span className="font-mono-tabular font-medium" style={{ color: voiceToneColor }}>
               {coreState === 'listening'
                 ? 'Listening'
+                : coreState === 'identifying'
+                ? 'Identifying'
+                : coreState === 'interrupted'
+                ? 'Interrupted'
                 : coreState === 'speaking'
                 ? 'Speaking'
                 : coreState === 'thinking'

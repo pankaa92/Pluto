@@ -11,15 +11,19 @@ interface JarvisCoreProps {
 const STATE_LABELS: Record<CoreState, string> = {
   idle: 'Standby',
   listening: 'Listening',
+  identifying: 'Identifying',
   thinking: 'Processing',
   speaking: 'Speaking',
+  interrupted: 'Interrupted',
 };
 
 const STATE_COLORS: Record<CoreState, { primary: string; rgb: string }> = {
   idle: { primary: '#00D9FF', rgb: '0, 217, 255' },
   listening: { primary: '#22C55E', rgb: '34, 197, 94' },
+  identifying: { primary: '#F59E0B', rgb: '245, 158, 11' },
   thinking: { primary: '#3B82F6', rgb: '59, 130, 246' },
   speaking: { primary: '#75ECFF', rgb: '117, 236, 255' },
+  interrupted: { primary: '#FB7185', rgb: '251, 113, 133' },
 };
 
 export const JarvisCore: React.FC<JarvisCoreProps> = ({
@@ -107,6 +111,10 @@ export const JarvisCore: React.FC<JarvisCoreProps> = ({
         const speed =
           curState === 'thinking'
             ? 0.024
+            : curState === 'identifying'
+            ? 0.02 + lvl * 0.012
+            : curState === 'interrupted'
+            ? 0.028
             : curState === 'speaking'
             ? 0.015 + lvl * 0.016
             : curState === 'listening'
@@ -279,6 +287,10 @@ export const JarvisCore: React.FC<JarvisCoreProps> = ({
       const speed =
         curState === 'speaking'
           ? 0.14 + smoothAmp * 0.12
+          : curState === 'interrupted'
+          ? 0.22
+          : curState === 'identifying'
+          ? 0.18
           : curState === 'listening'
           ? 0.11 + smoothAmp * 0.1
           : curState === 'thinking'
@@ -290,8 +302,10 @@ export const JarvisCore: React.FC<JarvisCoreProps> = ({
 
       const midY = cssH / 2;
       const maxSwing = isActive
-        ? curState === 'thinking'
+        ? curState === 'thinking' || curState === 'identifying'
           ? cssH * 0.28
+          : curState === 'interrupted'
+          ? cssH * 0.34
           : cssH * (0.16 + smoothAmp * 0.29)
         : cssH * 0.1;
 
