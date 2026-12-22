@@ -68,6 +68,13 @@ const ANAPHORIC_FOLLOWUP_RE =
 const IMPLICIT_ATTRIBUTE_FOLLOWUP_RE =
   /^\s*(?:and\s+|aur\s+|what\s+about\s+|how\s+about\s+|how\s+is\s+|how\s+much\s+|how\s+long\s+|iska\s+|uska\s+|total\s+|average\s+|approx\s+|kitna\s+|kitne\s+|kitni\s+)?(?:price|cost|rate|budget|kharcha|fees?|salary|fare|rent|kitna|kitne|kitni|battery(?:\s+life|\s+backup)?|camera(?:\s+quality)?|display|screen|sound|audio|ram|storage|processor|chip|performance|gaming|heating|build(?:\s+quality)?|design|mileage|range|speed|size|weight|timing|timings|time|duration|distance|location|address|route|weather|mausam|menu|recipe|ingredients?|calories|protein|reviews?|rating|specs?|features?|warranty|delivery|booking|steps?|tips?|deadline|meaning|matlab|fix|why|kyun|how|kaise|when|kab|where|kahan|kaunsa|kaunsi)(?:\s+(?:kya|hai|hain|hoga|hogi|kaisa|kaisi|kaise|lagega|lagegi|lagenge|aayega|aayegi|padega|padegi|milega|milegi|chalta|chalti|deti|deta|rahega|rahegi|batao|bataiye|in\s+india|india\s+mein|ka|ki|ke|lag|raha|rahi|rahe|mein|me|kitna|kitni|kitne))*\s*[?？!.]*\s*$/i;
 
+const MISSING_GEMINI_KEY_ERROR =
+  'GEMINI_API_KEY is not configured in Cloudflare Runtime Variables & Secrets (Production). Add it under Worker "pluto-personal-ai" → Settings → Variables and Secrets (not Build variables), redeploy, and verify /api/health shows hasGeminiKey: true.';
+
+function getGeminiKey(env: CfEnv): string {
+  return typeof env.GEMINI_API_KEY === 'string' ? env.GEMINI_API_KEY.trim() : '';
+}
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -617,8 +624,9 @@ function buildVoiceDirection(style: string, text: string, rate: number): string 
 }
 
 async function handleChatStream(request: Request, env: CfEnv): Promise<Response> {
-  if (!env.GEMINI_API_KEY) {
-    return jsonResponse({ error: 'GEMINI_API_KEY is not configured in Cloudflare secrets.' }, 500);
+  const apiKey = getGeminiKey(env);
+  if (!apiKey) {
+    return jsonResponse({ error: MISSING_GEMINI_KEY_ERROR }, 500);
   }
   const startedAt = Date.now();
   const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
@@ -644,7 +652,7 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
 
         for (const model of MODEL_CASCADE) {
           modelUsed = model;
-          const url = `${GEMINI_BASE}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(env.GEMINI_API_KEY!)}`;
+          const url = `${GEMINI_BASE}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
           const upstream = await fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -799,14 +807,15 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
 }
 
 async function handleChat(request: Request, env: CfEnv): Promise<Response> {
-  if (!env.GEMINI_API_KEY) {
-    return jsonResponse({ error: 'GEMINI_API_KEY is not configured in Cloudflare secrets.' }, 500);
+  const apiKey = getGeminiKey(env);
+  if (!apiKey) {
+    return jsonResponse({ error: MISSING_GEMINI_KEY_ERROR }, 500);
   }
   const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
   const ctx = buildPromptContext(body);
 
   for (const model of MODEL_CASCADE) {
-    const url = `${GEMINI_BASE}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+    const url = `${GEMINI_BASE}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
     const upstream = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -842,8 +851,9 @@ async function handleChat(request: Request, env: CfEnv): Promise<Response> {
 }
 
 async function handleTtsStream(request: Request, env: CfEnv): Promise<Response> {
-  if (!env.GEMINI_API_KEY) {
-    return jsonResponse({ error: 'GEMINI_API_KEY is not configured.' }, 500);
+  const apiKey = getGeminiKey(env);
+  if (!apiKey) {
+    return jsonResponse({ error: MISSING_GEMINI_KEY_ERROR }, 500);
   }
   const body = (await request.json().catch(() => ({}))) as {
     text?: string;
@@ -862,7 +872,7 @@ async function handleTtsStream(request: Request, env: CfEnv): Promise<Response> 
     async start(controller) {
       const send = (payload: unknown) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
       try {
-        const url = `${GEMINI_BASE}/models/${encodeURIComponent(TTS_MODEL)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(env.GEMINI_API_KEY!)}`;
+        const url = `${GEMINI_BASE}/models/${encodeURIComponent(TTS_MODEL)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
         const upstream = await fetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -917,7 +927,8 @@ async function handleTtsStream(request: Request, env: CfEnv): Promise<Response> 
 }
 
 async function handleTts(request: Request, env: CfEnv): Promise<Response> {
-  if (!env.GEMINI_API_KEY) return jsonResponse({ error: 'GEMINI_API_KEY is not configured.' }, 500);
+  const apiKey = getGeminiKey(env);
+  if (!apiKey) return jsonResponse({ error: MISSING_GEMINI_KEY_ERROR }, 500);
   const body = (await request.json().catch(() => ({}))) as {
     text?: string;
     voiceName?: string;
@@ -930,7 +941,7 @@ async function handleTts(request: Request, env: CfEnv): Promise<Response> {
   const voiceName = allowed.includes(String(body.voiceName || '')) ? String(body.voiceName) : 'Charon';
   const style = buildVoiceDirection(String(body.voiceStyle || ''), cleanText, Number(body.voiceRate || 1));
 
-  const url = `${GEMINI_BASE}/models/${encodeURIComponent(TTS_MODEL)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+  const url = `${GEMINI_BASE}/models/${encodeURIComponent(TTS_MODEL)}:generateContent?key=${encodeURIComponent(apiKey)}`;
   const upstream = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -954,10 +965,11 @@ async function handleTts(request: Request, env: CfEnv): Promise<Response> {
 }
 
 async function handleTranscribe(request: Request, env: CfEnv): Promise<Response> {
-  if (!env.GEMINI_API_KEY) return jsonResponse({ error: 'GEMINI_API_KEY is not configured.' }, 500);
+  const apiKey = getGeminiKey(env);
+  if (!apiKey) return jsonResponse({ error: MISSING_GEMINI_KEY_ERROR }, 500);
   const body = (await request.json().catch(() => ({}))) as { audioBase64?: string; mimeType?: string };
   if (!body.audioBase64) return jsonResponse({ error: 'Audio data is required.' }, 400);
-  const url = `${GEMINI_BASE}/models/${encodeURIComponent(MODEL_CASCADE[0])}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+  const url = `${GEMINI_BASE}/models/${encodeURIComponent(MODEL_CASCADE[0])}:generateContent?key=${encodeURIComponent(apiKey)}`;
   const upstream = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -980,14 +992,15 @@ async function handleTranscribe(request: Request, env: CfEnv): Promise<Response>
 }
 
 async function handleVision(request: Request, env: CfEnv): Promise<Response> {
-  if (!env.GEMINI_API_KEY) return jsonResponse({ error: 'GEMINI_API_KEY is not configured.' }, 500);
+  const apiKey = getGeminiKey(env);
+  if (!apiKey) return jsonResponse({ error: MISSING_GEMINI_KEY_ERROR }, 500);
   const body = (await request.json().catch(() => ({}))) as {
     imageBase64?: string;
     mimeType?: string;
     prompt?: string;
   };
   if (!body.imageBase64) return jsonResponse({ error: 'Image data is required.' }, 400);
-  const url = `${GEMINI_BASE}/models/gemini-3.5-flash:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+  const url = `${GEMINI_BASE}/models/gemini-3.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
   const upstream = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1010,8 +1023,9 @@ async function handleVision(request: Request, env: CfEnv): Promise<Response> {
 }
 
 function handleLiveWebSocket(request: Request, env: CfEnv): Response {
-  if (!env.GEMINI_API_KEY) {
-    return jsonResponse({ error: 'GEMINI_API_KEY is not configured.' }, 500);
+  const apiKey = getGeminiKey(env);
+  if (!apiKey) {
+    return jsonResponse({ error: MISSING_GEMINI_KEY_ERROR }, 500);
   }
   if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
     return new Response('Expected WebSocket upgrade', { status: 426 });
@@ -1037,7 +1051,7 @@ function handleLiveWebSocket(request: Request, env: CfEnv): Response {
       return;
     }
     if (msg.type === 'init' && !geminiWs) {
-      const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(env.GEMINI_API_KEY!)}`;
+      const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(apiKey)}`;
       geminiWs = new WebSocket(wsUrl);
       const operatorName = String(msg.userName || 'Operator').trim().split(/\s+/)[0] || 'Operator';
       const rawMemories = Array.isArray(msg.memories) ? (msg.memories as MemoryInput[]) : [];
@@ -1151,13 +1165,14 @@ export default {
     }
 
     if (path === '/api/health') {
-      return jsonResponse({ status: 'ok', runtime: 'cloudflare-workers', hasGeminiKey: Boolean(env.GEMINI_API_KEY) });
+      const hasGeminiKey = Boolean(getGeminiKey(env));
+      return jsonResponse({ status: 'ok', runtime: 'cloudflare-workers', hasGeminiKey });
     }
     if (path === '/api/pluto/providers' || path === '/api/jarvis/providers') {
       return jsonResponse({
-        gemini: Boolean(env.GEMINI_API_KEY),
-        groq: Boolean(env.GROQ_API_KEY),
-        openrouter: Boolean(env.OPENROUTER_API_KEY),
+        gemini: Boolean(getGeminiKey(env)),
+        groq: Boolean(env.GROQ_API_KEY?.trim()),
+        openrouter: Boolean(env.OPENROUTER_API_KEY?.trim()),
       });
     }
     if ((path === '/api/pluto/chat-stream' || path === '/api/jarvis/chat-stream') && request.method === 'POST') {
@@ -1190,8 +1205,9 @@ export default {
 };
 
 async function handleDiagnose(request: Request, env: CfEnv): Promise<Response> {
-  if (!env.GEMINI_API_KEY) {
-    return jsonResponse({ error: 'GEMINI_API_KEY is not configured in Cloudflare secrets.' }, 500);
+  const apiKey = getGeminiKey(env);
+  if (!apiKey) {
+    return jsonResponse({ error: MISSING_GEMINI_KEY_ERROR }, 500);
   }
   const body = (await request.json().catch(() => ({}))) as {
     events?: Array<Record<string, unknown>>;
@@ -1236,7 +1252,7 @@ Return JSON: {"summary":"...","severity":"info|warning|critical","rootCause":"..
 
   for (const model of MODEL_CASCADE) {
     try {
-      const url = `${GEMINI_BASE}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+      const url = `${GEMINI_BASE}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

@@ -317,6 +317,13 @@ function playTimerChime() {
   }
 }
 
+function isMobileBrowser(): boolean {
+  return (
+    typeof navigator !== 'undefined' &&
+    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '')
+  );
+}
+
 function playTurnHandoffChime() {
   try {
     const ctx = new AudioContext();
@@ -1237,9 +1244,12 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
   };
 
   const getOrOpenMicStream = async (): Promise<MediaStream> => {
-    const existing = warmMicStreamRef.current;
-    if (existing && existing.getAudioTracks().some((t) => t.readyState === 'live')) {
-      return existing;
+    const mobile = isMobileBrowser();
+    if (!mobile) {
+      const existing = warmMicStreamRef.current;
+      if (existing && existing.getAudioTracks().some((t) => t.readyState === 'live')) {
+        return existing;
+      }
     }
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -1248,7 +1258,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         autoGainControl: true,
       },
     });
-    if (liveDialogueRef.current) {
+    if (!mobile && liveDialogueRef.current) {
       warmMicStreamRef.current = stream;
     }
     return stream;
@@ -1305,7 +1315,10 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
   };
 
   const startBargeInListener = (spokenHint = '') => {
+    // On mobile Android/iOS, opening SpeechRecognition + getUserMedia simultaneously during TTS
+    // locks or silently mutes the hardware audio route for turn 2. Users can tap the orb to interrupt.
     if (
+      isMobileBrowser() ||
       bargeInActiveRef.current ||
       !liveDialogueRef.current ||
       userStoppedCaptureRef.current ||
@@ -1680,10 +1693,19 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       lastAudioStoppedAtRef.current = Date.now();
       setAudioLevel(0.1);
       if (opts?.autoListenAfter) {
-        playTurnHandoffChime();
-        setSpokenStatus('Done — your turn, speak now.');
-        // Transition directly into listening using the warm mic stream with zero dead air
-        void startVoiceCaptureRef.current();
+        const mobile = isMobileBrowser();
+        if (!mobile) {
+          playTurnHandoffChime();
+          setSpokenStatus('Done — your turn, speak now.');
+          void startVoiceCaptureRef.current();
+        } else {
+          setSpokenStatus('Done — your turn, speak now.');
+          setTimeout(() => {
+            if (!userStoppedCaptureRef.current && !isSubmittingRef.current) {
+              void startVoiceCaptureRef.current();
+            }
+          }, 380);
+        }
       } else {
         setCoreState('idle');
       }
@@ -2787,7 +2809,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           if (!speechCancelled) {
             setAudioLevel(0.1);
             if (continueDialogue) {
-              playTurnHandoffChime();
+              const mobile = isMobileBrowser();
+              if (!mobile) playTurnHandoffChime();
               setSpokenStatus('Done — your turn, speak now.');
               setTimeout(() => {
                 if (
@@ -2797,7 +2820,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                 ) {
                   void startVoiceCaptureRef.current();
                 }
-              }, 20);
+              }, mobile ? 380 : 20);
             } else {
               setSpokenStatus('Done speaking.');
               setCoreState('idle');
@@ -2808,7 +2831,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             cancelStreamSpeechRef.current = null;
           }
           if (continueDialogue) {
-            playTurnHandoffChime();
+            const mobile = isMobileBrowser();
+            if (!mobile) playTurnHandoffChime();
             setSpokenStatus('Done — your turn, speak now.');
             setTimeout(() => {
               if (
@@ -2818,7 +2842,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               ) {
                 void startVoiceCaptureRef.current();
               }
-            }, 20);
+            }, mobile ? 380 : 20);
           } else {
             setCoreState('idle');
           }
@@ -2845,7 +2869,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             ) {
               void startVoiceCaptureRef.current();
             }
-          }, 140);
+          }, isMobileBrowser() ? 380 : 140);
         } else {
           setCoreState('idle');
         }
@@ -3020,7 +3044,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       activeSpeechRecRef.current = null;
     }
     if (streamRef.current) {
-      if (releaseWarm || !liveDialogueRef.current || userStoppedCaptureRef.current) {
+      if (releaseWarm || isMobileBrowser() || !liveDialogueRef.current || userStoppedCaptureRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
         if (warmMicStreamRef.current === streamRef.current) {
           warmMicStreamRef.current = null;
@@ -3647,7 +3671,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       };
       updateMeter();
     } catch (capErr) {
-      isCapturingRef.current = false;
+      cleanupMicStream(true);
       const errName = (capErr as { name?: string } | undefined)?.name || '';
       const isPermDenied = errName === 'NotAllowedError' || errName === 'PermissionDeniedError';
       recordDiagnostic({
