@@ -1492,7 +1492,11 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     return audio.play();
   };
 
-  const speakWithBrowserFallback = (text: string, onDone: () => void) => {
+  const speakWithBrowserFallback = (
+    text: string,
+    onDone: () => void,
+    maxStartWaitMs = 4500
+  ) => {
     const cleanText = formatTextForSpeech(text);
     if (!cleanText) {
       onDone();
@@ -1572,12 +1576,12 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         }
       }, 1200);
 
-      // Guard against macOS Chrome silently dropping utterances while giving Indian voices enough time to load
+      // Guard against macOS/mobile browsers silently dropping utterances while giving Indian voices time to load
       startWatchdog = setTimeout(() => {
         if (!finished && !hasStarted && !window.speechSynthesis.speaking) {
           doneOnce();
         }
-      }, 4500);
+      }, maxStartWaitMs);
 
       // Activity-based stall watchdog: refreshed on every chunk start/boundary/end and re-armed while speaking is active
       let watchdogRearms = 0;
@@ -1968,13 +1972,26 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     setShowChatInterface(false);
 
     // Speak wake acknowledgement instantaneously via browser speech so cloud TTS quota is preserved for full replies
+    const isMobileDevice =
+      typeof navigator !== 'undefined' &&
+      /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
     stopAudioPlayback();
     setCoreState('speaking');
+    let ackDone = false;
     const finishInstantAck = () => {
+      if (ackDone) return;
+      ackDone = true;
       setAudioLevel(0.1);
-      void startVoiceCaptureRef.current();
+      // On mobile, let the OS audio route switch cleanly from TTS playback back to microphone capture
+      if (isMobileDevice) {
+        setTimeout(() => {
+          void startVoiceCaptureRef.current();
+        }, 180);
+      } else {
+        void startVoiceCaptureRef.current();
+      }
     };
-    if (!speakWithBrowserFallback(ackText, finishInstantAck)) {
+    if (!speakWithBrowserFallback(ackText, finishInstantAck, isMobileDevice ? 1600 : 4500)) {
       finishInstantAck();
     }
   };
@@ -3017,7 +3034,11 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     setError(null);
     stopAudioPlayback();
 
-    // Release any running wake-word SpeechRecognition immediately so command recognition doesn't collide
+    const isMobileDevice =
+      typeof navigator !== 'undefined' &&
+      /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+
+    // Release any running wake-word SpeechRecognition immediately so command capture never collides on mobile
     if (wakeRecRef.current) {
       try {
         (wakeRecRef.current as { abort?: () => void }).abort?.();
@@ -3026,10 +3047,11 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         // ignore
       }
       wakeRecRef.current = null;
-      await new Promise((r) => setTimeout(r, 40));
+      await new Promise((r) => setTimeout(r, isMobileDevice ? 260 : 60));
     }
 
     let hasSpokenEnergy = Boolean(seededText);
+    let vadSuspended = false;
     let peakVoiceAvg = 0;
     let peakRms = 0;
     let calibratedFloor = 10;
@@ -3045,12 +3067,29 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         warmMicStreamRef.current &&
           warmMicStreamRef.current.getAudioTracks().some((t) => t.readyState === 'live')
       );
-      const stream = await getOrOpenMicStream();
+      let stream: MediaStream;
+      try {
+        stream = await getOrOpenMicStream();
+      } catch (micErr) {
+        const errName = (micErr as { name?: string } | undefined)?.name || '';
+        // On Android/iOS, the mic may briefly report busy right after wake SpeechRecognition stops — retry once
+        if (
+          errName === 'NotReadableError' ||
+          errName === 'AbortError' ||
+          errName === 'TrackStartError'
+        ) {
+          await new Promise((r) => setTimeout(r, 380));
+          stream = await getOrOpenMicStream();
+        } else {
+          throw micErr;
+        }
+      }
       streamRef.current = stream;
       setMicStatus('active');
       setCoreState('listening');
 
-      // Run browser live SpeechRecognition in parallel for instant transcript display & handoff
+      // Run browser live SpeechRecognition in parallel on desktop only — on mobile Android/iOS, running
+      // SpeechRecognition concurrently with MediaRecorder often starves or mutes the microphone completely.
       const SpeechRec =
         (window as unknown as { SpeechRecognition?: new () => unknown; webkitSpeechRecognition?: new () => unknown })
           .SpeechRecognition ||
@@ -3060,7 +3099,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       let finalFinishTimer: ReturnType<typeof setTimeout> | null = null;
       let lastRecConfidence = 0;
 
-      if (SpeechRec) {
+      if (SpeechRec && !isMobileDevice) {
         type RecItem = { transcript: string; confidence?: number };
         type RecRes = { isFinal?: boolean; 0?: RecItem };
         type RecObj = {
@@ -3140,10 +3179,32 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         }
       }
 
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm')
-        ? 'audio/webm'
-        : 'audio/mp4';
-      const recorder = new MediaRecorder(stream, { mimeType });
+      const mimeCandidates = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+        'audio/aac',
+        'audio/ogg;codecs=opus',
+      ];
+      let chosenMimeType = '';
+      if (typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function') {
+        chosenMimeType = mimeCandidates.find((m) => {
+          try {
+            return MediaRecorder.isTypeSupported(m);
+          } catch {
+            return false;
+          }
+        }) || '';
+      }
+      let recorder: MediaRecorder;
+      try {
+        recorder = chosenMimeType
+          ? new MediaRecorder(stream, { mimeType: chosenMimeType })
+          : new MediaRecorder(stream);
+      } catch {
+        recorder = new MediaRecorder(stream);
+      }
+      const mimeType = recorder.mimeType || chosenMimeType || (isMobileDevice ? 'audio/mp4' : 'audio/webm');
       mediaRecorderRef.current = recorder;
       audioChunksRef.current = [];
 
@@ -3348,11 +3409,14 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
 
         const requiredPeak = Math.max(12, calibratedFloor * 1.65);
         const requiredRms = Math.max(0.012, rmsFloor * 2.15);
-        if (
-          !hasSpokenEnergy ||
-          (peakVoiceAvg < requiredPeak && peakRms < requiredRms) ||
-          blob.size < 4500
-        ) {
+        // When mobile AudioContext VAD stayed suspended (common after wake-word without a fresh tap),
+        // let the recorded audio reach the server where [SILENT] + phantom-audio guards safely filter silence
+        const rejectAsSilence = vadSuspended
+          ? blob.size < 4500
+          : !hasSpokenEnergy ||
+            (peakVoiceAvg < requiredPeak && peakRms < requiredRms) ||
+            blob.size < 4500;
+        if (rejectAsSilence) {
           silentRetryCountRef.current = 0;
           setSpokenStatus(
             settings.wakeWordEnabled
@@ -3392,7 +3456,22 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       if (audioCtx.state === 'suspended') {
         await audioCtx.resume().catch(() => {});
       }
+      vadSuspended = audioCtx.state !== 'running';
       audioCtxRef.current = audioCtx;
+      if (vadSuspended) {
+        setSpokenStatus('Listening… speak now (tap orb when done).');
+        const mobileFallbackStopTimer = setTimeout(() => {
+          if (mediaRecorderRef.current === recorder && recorder.state === 'recording') {
+            stopVoiceCapture();
+          }
+        }, 6000);
+        const prevOnStop = recorder.onstop;
+        recorder.onstop = function (ev) {
+          clearTimeout(mobileFallbackStopTimer);
+          if (typeof prevOnStop === 'function') prevOnStop.call(this, ev);
+        };
+        return;
+      }
       const source = audioCtx.createMediaStreamSource(stream);
       const highpass = audioCtx.createBiquadFilter();
       highpass.type = 'highpass';
@@ -3534,10 +3613,16 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         rafRef.current = requestAnimationFrame(updateMeter);
       };
       updateMeter();
-    } catch {
+    } catch (capErr) {
       isCapturingRef.current = false;
-      setMicStatus('denied');
-      setError('Microphone permission is unavailable. You can continue using text commands.');
+      const errName = (capErr as { name?: string } | undefined)?.name || '';
+      const isPermDenied = errName === 'NotAllowedError' || errName === 'PermissionDeniedError';
+      setMicStatus(isPermDenied ? 'denied' : 'ready');
+      setError(
+        isPermDenied
+          ? 'Microphone permission is unavailable. You can continue using text commands.'
+          : 'Could not open the microphone just now — tap Talk to PLUTO to try again.'
+      );
       setCoreState('idle');
     }
   };
@@ -4345,11 +4430,16 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     let restartTimer: ReturnType<typeof setTimeout> | null = null;
     let lastInterimWakeNorm = '';
 
+    const isMobileWake =
+      typeof navigator !== 'undefined' &&
+      /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+
     const triggerWakeAck = (rawText: string) => {
       if (wakeTriggered || disposed) return;
       wakeTriggered = true;
       if (interimWakeTimer) clearTimeout(interimWakeTimer);
       try {
+        (rec as { abort?: () => void }).abort?.();
         rec.stop();
       } catch {
         // ignore
@@ -4357,7 +4447,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       const isHinglishWake = isHindiOrHinglishText(rawText);
       handoffTimer = setTimeout(() => {
         if (!disposed) acknowledgeWakeRef.current(isHinglishWake);
-      }, 60);
+      }, isMobileWake ? 220 : 60);
     };
 
     const rec = new SpeechRec() as RecognitionLike;
@@ -4401,6 +4491,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         wakeTriggered = true;
         if (interimWakeTimer) clearTimeout(interimWakeTimer);
         try {
+          (rec as { abort?: () => void }).abort?.();
           rec.stop();
         } catch {
           // ignore
