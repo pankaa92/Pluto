@@ -3719,6 +3719,115 @@ async function startServer() {
     }
   });
 
+  app.post(['/api/pluto/diagnose', '/api/jarvis/diagnose'], async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        return res.status(500).json({
+          error: 'GEMINI_API_KEY is not configured. Add it in Settings > Secrets.',
+        });
+      }
+
+      const rawEvents = Array.isArray(req.body?.events) ? req.body.events.slice(0, 20) : [];
+      const userNote = String(req.body?.userNote || '').replace(/AIza[0-9A-Za-z_-]{16,}|Bearer\s+\S+/gi, '[REDACTED]').slice(0, 600);
+      const device = String(req.body?.device || 'unknown').slice(0, 24);
+      const safeEvents = rawEvents.map((e: Record<string, unknown>) => ({
+        category: String(e?.category || 'runtime').slice(0, 24),
+        severity: String(e?.severity || 'warning').slice(0, 16),
+        code: String(e?.code || '').slice(0, 48),
+        message: String(e?.message || '').replace(/AIza[0-9A-Za-z_-]{16,}|Bearer\s+\S+/gi, '[REDACTED]').slice(0, 280),
+        source: String(e?.source || '').slice(0, 140),
+        device: String(e?.device || '').slice(0, 16),
+        count: Number(e?.count || 1),
+        ageSec: Number(e?.ageSec || 0),
+      }));
+
+      const prompt = `You are PLUTO's internal self-diagnostics advisor. Analyze the sanitized issue log and user note below, and return ONLY valid JSON explaining WHAT the issue is, WHY it happened, and WHERE the fix is needed. Do NOT claim you edited any code.
+
+PLUTO CODEBASE MAP (use exact real paths only):
+- src/components/CommandCenter.tsx: voice capture, wake-word handoff (triggerWakeAck, startVoiceCapture), mobile MediaRecorder/AudioContext VAD, Live Call WebSocket client (openLiveSocket, processor.onaudioprocess), streaming TTS playback (speakChunkViaCloudPcm, speakWithBrowserFallback).
+- src/lib/voiceIdentity.ts: acoustic speaker recognition, click/noise/hum rejection (extractVoiceprintFromSamples, isCleanVoiceSample), guest name validation (isLikelyValidPersonName, extractNamedGuestFromReply), phantom transcript filter (isPhantomAudioTranscript).
+- src/lib/commandPolicy.ts: safe browser/mobile action links, GUI approval gate (isBasicSafeCommand, isGuiControlCommand), stop-voice intent detection.
+- src/lib/desktopAgentBridge.ts: pairing/token/HTTP bridge to local desktop agent on 127.0.0.1:8765.
+- src/lib/diagnostics.ts: local sanitized error capture and offline fix hints.
+- src/lib/firebase.ts & firestore.rules: Firebase Auth & Firestore database access rules.
+- src/components/ControlAndDeviceViews.tsx: Settings, Computer Control, Device Manager, Diagnostics panel.
+- src/App.tsx: main state, chat sending, speaker/memory syncing, action execution.
+- server.ts: Express backend for /api/pluto/chat-stream, /api/pluto/tts-stream, /api/pluto/transcribe, /api/pluto/vision, /api/pluto/diagnose, /api/pluto/live, topic tracking (IMPLICIT_ATTRIBUTE_FOLLOWUP_RE, analyzeTurnTopic), and model cascade.
+- worker/index.ts: Cloudflare Workers backend mirroring server.ts routes and env.GEMINI_API_KEY secret checks.
+- wrangler.toml: Cloudflare Worker configuration (name = pluto-personal-ai).
+- desktop-agent/pluto-agent.mjs: Local Node desktop agent v2.0.0 (/health, /execute, /overlay, /kill, /safety/resume, approval gate).
+
+Device: ${device}
+User Note: ${userNote || '(none)'}
+Recent Events: ${JSON.stringify(safeEvents)}
+
+Return JSON with this exact schema:
+{
+  "summary": "1 concise plain-English sentence naming the main issue",
+  "severity": "info" | "warning" | "critical",
+  "rootCause": "1-2 clear sentences explaining why it happened",
+  "whereToFix": [
+    {
+      "file": "exact real file path from map above",
+      "area": "function, route, or setting name",
+      "reason": "why this spot caused the problem",
+      "suggestedCheck": "concrete check or change needed here"
+    }
+  ],
+  "nextSteps": ["short actionable step 1", "short actionable step 2"]
+}`;
+
+      const diagCascade = getModelCascade('gemini-3.5-flash-lite');
+      let parsed: Record<string, unknown> | null = null;
+      let lastErr: unknown = null;
+      for (const mdl of diagCascade) {
+        try {
+          const resp = await ai.models.generateContent({
+            model: mdl,
+            contents: prompt,
+            config: {
+              responseMimeType: 'application/json',
+              thinkingConfig: { thinkingLevel: getThinkingLevelForModel(mdl) },
+            },
+          });
+          const rawText = (resp.text || '').trim();
+          const cleaned = rawText.replace(/^```(?:json)?\s*|\s*```$/g, '');
+          parsed = JSON.parse(cleaned) as Record<string, unknown>;
+          break;
+        } catch (err) {
+          lastErr = err;
+          markModelCooldown(mdl, getErrorStatus(err));
+        }
+      }
+      if (!parsed) throw lastErr || new Error('Diagnosis failed.');
+
+      res.json({
+        summary: String(parsed.summary || 'Analyzed recent events.'),
+        severity:
+          parsed.severity === 'critical' || parsed.severity === 'warning' || parsed.severity === 'info'
+            ? parsed.severity
+            : 'warning',
+        rootCause: String(parsed.rootCause || 'See the suggested files below.'),
+        whereToFix: Array.isArray(parsed.whereToFix)
+          ? parsed.whereToFix.slice(0, 5).map((f: Record<string, unknown>) => ({
+              file: String(f?.file || ''),
+              area: String(f?.area || ''),
+              reason: String(f?.reason || ''),
+              suggestedCheck: String(f?.suggestedCheck || ''),
+            }))
+          : [],
+        nextSteps: Array.isArray(parsed.nextSteps)
+          ? parsed.nextSteps.slice(0, 5).map((s) => String(s))
+          : [],
+        analyzedBy: 'ai',
+      });
+    } catch (error) {
+      const formatted = formatGeminiError(error, 'Diagnosis failed.');
+      console.warn(`PLUTO diagnose error (${formatted.status}):`, formatted.message);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
   let transcribeCooldownUntil = 0;
   const TRANSCRIBE_COOLDOWN_MS = 60_000;
 

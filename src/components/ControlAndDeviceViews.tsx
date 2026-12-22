@@ -52,6 +52,7 @@ import {
 } from '../lib/desktopAgentBridge';
 import { PWAInstallButton } from './PWAInstallButton';
 import { VoiceProfilesPanel } from './VoiceProfilesPanel';
+import { DiagnosticsPanel } from './DiagnosticsPanel';
 import plutoAgentSource from '../../desktop-agent/pluto-agent.mjs?raw';
 
 interface ComputerControlProps {
@@ -1422,6 +1423,8 @@ export const SettingsView: React.FC<SettingsProps> = ({
             onSelectActiveSpeaker={onSelectActiveSpeaker}
           />
         )}
+
+        <DiagnosticsPanel />
 
         <section className="jarvis-surface rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-start gap-3">

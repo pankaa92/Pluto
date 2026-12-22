@@ -1178,6 +1178,9 @@ export default {
     if ((path === '/api/pluto/vision' || path === '/api/jarvis/vision') && request.method === 'POST') {
       return handleVision(request, env);
     }
+    if ((path === '/api/pluto/diagnose' || path === '/api/jarvis/diagnose') && request.method === 'POST') {
+      return handleDiagnose(request, env);
+    }
     if (path === '/api/pluto/live' || path === '/api/jarvis/live') {
       return handleLiveWebSocket(request, env);
     }
@@ -1185,3 +1188,93 @@ export default {
     return env.ASSETS.fetch(request);
   },
 };
+
+async function handleDiagnose(request: Request, env: CfEnv): Promise<Response> {
+  if (!env.GEMINI_API_KEY) {
+    return jsonResponse({ error: 'GEMINI_API_KEY is not configured in Cloudflare secrets.' }, 500);
+  }
+  const body = (await request.json().catch(() => ({}))) as {
+    events?: Array<Record<string, unknown>>;
+    userNote?: string;
+    device?: string;
+  };
+  const redact = (v: unknown, max: number) =>
+    String(v ?? '')
+      .replace(/AIza[0-9A-Za-z_-]{16,}|Bearer\s+\S+/gi, '[REDACTED]')
+      .slice(0, max);
+
+  const safeEvents = (Array.isArray(body.events) ? body.events.slice(0, 20) : []).map((e) => ({
+    category: redact(e?.category || 'runtime', 24),
+    severity: redact(e?.severity || 'warning', 16),
+    code: redact(e?.code || '', 48),
+    message: redact(e?.message || '', 280),
+    source: redact(e?.source || '', 140),
+    device: redact(e?.device || '', 16),
+    count: Number(e?.count || 1),
+    ageSec: Number(e?.ageSec || 0),
+  }));
+
+  const prompt = `You are PLUTO's self-diagnostics advisor. Analyze the issue log and note below, and return ONLY valid JSON explaining WHAT the issue is, WHY it happened, and WHERE the fix is needed. Use only these real paths:
+- src/components/CommandCenter.tsx (voice capture, mobile wake handoff, MediaRecorder/AudioContext VAD, Live Call WS, TTS playback)
+- src/lib/voiceIdentity.ts (speaker recognition, noise/hum filter, name validation, phantom transcript filter)
+- src/lib/commandPolicy.ts (safe links, GUI approval gate, stop intent)
+- src/lib/desktopAgentBridge.ts (desktop agent bridge)
+- src/lib/diagnostics.ts (local error capture & hints)
+- src/lib/firebase.ts & firestore.rules (Auth & Firestore rules)
+- src/components/ControlAndDeviceViews.tsx (Settings & Diagnostics UI)
+- src/App.tsx (main state, chat, actions)
+- server.ts (Express API & topic tracking)
+- worker/index.ts (Cloudflare Worker API & GEMINI_API_KEY checks)
+- wrangler.toml (Cloudflare config)
+- desktop-agent/pluto-agent.mjs (local desktop agent v2.0.0)
+
+Device: ${redact(body.device || 'unknown', 24)}
+User Note: ${redact(body.userNote || '(none)', 600)}
+Recent Events: ${JSON.stringify(safeEvents)}
+
+Return JSON: {"summary":"...","severity":"info|warning|critical","rootCause":"...","whereToFix":[{"file":"...","area":"...","reason":"...","suggestedCheck":"..."}],"nextSteps":["..."]}`;
+
+  for (const model of MODEL_CASCADE) {
+    try {
+      const url = `${GEMINI_BASE}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          generationConfig: { responseMimeType: 'application/json' },
+        }),
+      });
+      if (!res.ok) continue;
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      const cleaned = raw.replace(/^```(?:json)?\s*|\s*```$/g, '').trim();
+      const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+      return jsonResponse({
+        summary: String(parsed.summary || 'Analyzed recent events.'),
+        severity:
+          parsed.severity === 'critical' || parsed.severity === 'warning' || parsed.severity === 'info'
+            ? parsed.severity
+            : 'warning',
+        rootCause: String(parsed.rootCause || 'See the suggested files below.'),
+        whereToFix: Array.isArray(parsed.whereToFix)
+          ? parsed.whereToFix.slice(0, 5).map((f: Record<string, unknown>) => ({
+              file: String(f?.file || ''),
+              area: String(f?.area || ''),
+              reason: String(f?.reason || ''),
+              suggestedCheck: String(f?.suggestedCheck || ''),
+            }))
+          : [],
+        nextSteps: Array.isArray(parsed.nextSteps)
+          ? parsed.nextSteps.slice(0, 5).map((s) => String(s))
+          : [],
+        analyzedBy: 'ai',
+      });
+    } catch {
+      continue;
+    }
+  }
+  return jsonResponse({ error: 'Diagnosis service temporarily unavailable.' }, 503);
+}

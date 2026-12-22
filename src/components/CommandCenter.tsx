@@ -55,6 +55,11 @@ import {
 import { isStopVoiceIntent } from '../lib/commandPolicy';
 import { isWakeOnlyUtterance, matchWakePhrase } from '../lib/wakeWord';
 import {
+  isDiagnosticQuestion,
+  recordDiagnostic,
+  requestSmartDiagnosis,
+} from '../lib/diagnostics';
+import {
   getQuotaPressureRatio,
   loadDailyQuotaUsage,
   loadQuotaPrefs,
@@ -2856,7 +2861,14 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       setLiveTranscript('');
       const isCancelled = chatAbort.signal.aborted;
       if (!isCancelled) {
-        setError(err instanceof Error ? err.message : 'Unable to reach PLUTO.');
+        const msg = err instanceof Error ? err.message : 'Unable to reach PLUTO.';
+        recordDiagnostic({
+          category: 'api',
+          severity: /api.?key|401|403|500/i.test(msg) ? 'critical' : 'warning',
+          message: msg,
+          source: 'CommandCenter.tsx:submitCommandWithStreamingSpeech',
+        });
+        setError(msg);
       }
       setCoreState('idle');
     }
@@ -2927,6 +2939,27 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     if (isWakeOnlyUtterance(trimmed)) {
       setInput('');
       await acknowledgeWakeAndListen(isHindiOrHinglishText(trimmed));
+      return;
+    }
+
+    // If the user asks PLUTO what went wrong or where the fix is needed, diagnose directly using local logs + AI
+    if (isDiagnosticQuestion(trimmed)) {
+      setInput('');
+      setCoreState('thinking');
+      setSpokenStatus('Checking diagnostics…');
+      try {
+        const diag = await requestSmartDiagnosis(trimmed);
+        const topFix = diag.whereToFix[0];
+        const spokenSummary = topFix
+          ? `${diag.summary} Fix is likely needed in ${topFix.file}${topFix.area ? ` (${topFix.area})` : ''}. ${topFix.suggestedCheck}`
+          : `${diag.summary} ${diag.rootCause}`;
+        setSpokenStatus(spokenSummary);
+        setCoreState('idle');
+        await speakTextRef.current?.(spokenSummary, { autoListenAfter: fromVoice && liveDialogueRef.current });
+      } catch {
+        setSpokenStatus('Check Settings → Self-Diagnostics for full details.');
+        setCoreState('idle');
+      }
       return;
     }
 
@@ -3617,6 +3650,15 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       isCapturingRef.current = false;
       const errName = (capErr as { name?: string } | undefined)?.name || '';
       const isPermDenied = errName === 'NotAllowedError' || errName === 'PermissionDeniedError';
+      recordDiagnostic({
+        category: 'voice',
+        severity: isPermDenied ? 'critical' : 'warning',
+        code: errName || 'MicCaptureError',
+        message:
+          (capErr as { message?: string } | undefined)?.message ||
+          (isPermDenied ? 'Microphone permission denied' : 'Could not open microphone after wake/tap'),
+        source: 'CommandCenter.tsx:startVoiceCapture',
+      });
       setMicStatus(isPermDenied ? 'denied' : 'ready');
       setError(
         isPermDenied
@@ -4353,7 +4395,16 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       };
 
       openLiveSocket(false);
-    } catch {
+    } catch (liveErr) {
+      recordDiagnostic({
+        category: 'live_call',
+        severity: 'warning',
+        code: (liveErr as { name?: string } | undefined)?.name || 'LiveMicError',
+        message:
+          (liveErr as { message?: string } | undefined)?.message ||
+          'Microphone permission is unavailable for Live Voice.',
+        source: 'CommandCenter.tsx:startLiveStreamVoice',
+      });
       setError('Microphone permission is unavailable for Live Voice.');
       stopLiveStreamVoice();
     }
