@@ -1247,8 +1247,13 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     const mobile = isMobileBrowser();
     if (!mobile) {
       const existing = warmMicStreamRef.current;
-      if (existing && existing.getAudioTracks().some((t) => t.readyState === 'live')) {
+      // Only reuse a warm mic track when it is genuinely live AND unmuted (OSes mute idle tracks after TTS)
+      if (existing && existing.getAudioTracks().some((t) => t.readyState === 'live' && !t.muted)) {
         return existing;
+      }
+      if (existing) {
+        existing.getTracks().forEach((t) => t.stop());
+        warmMicStreamRef.current = null;
       }
     }
     const stream = await navigator.mediaDevices.getUserMedia({
@@ -1280,7 +1285,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     return matched / hWords.length >= 0.6;
   };
 
-  const stopAudioPlayback = () => {
+  const stopAudioPlayback = (skipIdleReset = false) => {
     lastAudioStoppedAtRef.current = Date.now();
     stopBargeInListener();
     if (cancelStreamSpeechRef.current) {
@@ -1308,7 +1313,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
-    if (coreState === 'speaking') {
+    if (!skipIdleReset && coreState === 'speaking') {
       setCoreState('idle');
       setAudioLevel(0.1);
     }
@@ -1696,16 +1701,13 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         const mobile = isMobileBrowser();
         if (!mobile) {
           playTurnHandoffChime();
-          setSpokenStatus('Done — your turn, speak now.');
-          void startVoiceCaptureRef.current();
-        } else {
-          setSpokenStatus('Done — your turn, speak now.');
-          setTimeout(() => {
-            if (!userStoppedCaptureRef.current && !isSubmittingRef.current) {
-              void startVoiceCaptureRef.current();
-            }
-          }, 380);
         }
+        setSpokenStatus('Done — your turn, speak now.');
+        setTimeout(() => {
+          if (!userStoppedCaptureRef.current && !isSubmittingRef.current) {
+            void startVoiceCaptureRef.current();
+          }
+        }, mobile ? 380 : 220);
       } else {
         setCoreState('idle');
       }
@@ -2820,7 +2822,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                 ) {
                   void startVoiceCaptureRef.current();
                 }
-              }, mobile ? 380 : 20);
+              }, mobile ? 380 : 220);
             } else {
               setSpokenStatus('Done speaking.');
               setCoreState('idle');
@@ -2842,7 +2844,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               ) {
                 void startVoiceCaptureRef.current();
               }
-            }, mobile ? 380 : 20);
+            }, mobile ? 380 : 220);
           } else {
             setCoreState('idle');
           }
@@ -3089,7 +3091,9 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     liveTranscriptRef.current = seededText;
     setLiveTranscript(seededText);
     setError(null);
-    stopAudioPlayback();
+    // Keep coreState out of 'idle' during handoff so wake-word SpeechRecognition never collides with mic open
+    stopAudioPlayback(true);
+    setCoreState('listening');
 
     const isMobileDevice =
       typeof navigator !== 'undefined' &&
@@ -3121,8 +3125,9 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
 
     try {
       const reusedWarm = Boolean(
-        warmMicStreamRef.current &&
-          warmMicStreamRef.current.getAudioTracks().some((t) => t.readyState === 'live')
+        !isMobileDevice &&
+          warmMicStreamRef.current &&
+          warmMicStreamRef.current.getAudioTracks().some((t) => t.readyState === 'live' && !t.muted)
       );
       let stream: MediaStream;
       try {
@@ -3423,8 +3428,10 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         const instantIsTimestamp =
           /^(?:\[|\()?\s*\d{1,2}:\d{2}(?::\d{2})?\s*(?:\]|\))?[.!?।]*$/.test(instantText);
         const instantAlphaLen = instantText.replace(/[^\p{L}\p{N}]/gu, '').length;
+        const instantWordCount = instantText.split(/\s+/).filter(Boolean).length;
         const isEchoOfPluto =
-          Date.now() - lastAudioStoppedAtRef.current < 2600 &&
+          Date.now() - lastAudioStoppedAtRef.current < 1400 &&
+          instantWordCount >= 2 &&
           Boolean(bargeInTextRef.current) &&
           isLikelySelfEcho(instantText, bargeInTextRef.current);
         const isPhantomInstant =
@@ -3474,6 +3481,13 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             (peakVoiceAvg < requiredPeak && peakRms < requiredRms) ||
             blob.size < 4500;
         if (rejectAsSilence) {
+          recordDiagnostic({
+            category: 'voice',
+            severity: 'info',
+            code: vadSuspended ? 'VadSuspendedSmallBlob' : 'TurnSilenceRejected',
+            message: `Rejected turn as silence (size=${blob.size}, peak=${peakVoiceAvg.toFixed(1)}/${requiredPeak.toFixed(1)}, rms=${peakRms.toFixed(4)}/${requiredRms.toFixed(4)}, energy=${hasSpokenEnergy}, vadSuspended=${vadSuspended})`,
+            source: 'CommandCenter.tsx:recorder.onstop',
+          });
           silentRetryCountRef.current = 0;
           setSpokenStatus(
             settings.wakeWordEnabled
@@ -3608,14 +3622,15 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           floorSum += voiceAvg;
           rmsSum += rms;
           floorSamples += 1;
-          calibratedFloor = Math.min(20, Math.max(4, floorSum / floorSamples));
-          rmsFloor = Math.min(0.018, Math.max(0.003, rmsSum / floorSamples));
+          // Cap noise-floor calibration so Turn-1 TTS echo tail or chime never locks out normal Turn-2 speech
+          calibratedFloor = Math.min(12, Math.max(4, floorSum / floorSamples));
+          rmsFloor = Math.min(0.009, Math.max(0.003, rmsSum / floorSamples));
           rafRef.current = requestAnimationFrame(updateMeter);
           return;
         }
 
-        const activeThreshold = Math.max(11, calibratedFloor * 1.65);
-        const rmsThreshold = Math.max(0.012, rmsFloor * 2.1);
+        const activeThreshold = Math.max(10, calibratedFloor * 1.55);
+        const rmsThreshold = Math.max(0.01, rmsFloor * 1.9);
         // Reject sharp mouse clicks, desk taps, and mechanical keystrokes via crest factor + ZCR + 4.2-9kHz click band
         const isImpulsiveClick = crestFactor > 5.8 || zcr > 0.26 || clickAvg > voiceAvg * 0.9;
         const isSpeechLikeFrame =
@@ -3647,8 +3662,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             speechStreakStartAt = null;
           }
           // Adapt ambient noise floor steadily without letting it drift out of human speech range
-          calibratedFloor = Math.min(22, Math.max(4, calibratedFloor * 0.94 + voiceAvg * 0.06));
-          rmsFloor = Math.min(0.018, Math.max(0.003, rmsFloor * 0.94 + rms * 0.06));
+          calibratedFloor = Math.min(14, Math.max(4, calibratedFloor * 0.94 + voiceAvg * 0.06));
+          rmsFloor = Math.min(0.011, Math.max(0.003, rmsFloor * 0.94 + rms * 0.06));
 
           const dynamicSilenceMs = endsWithConnector(liveTranscriptRef.current)
             ? 1300
