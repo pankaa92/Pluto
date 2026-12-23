@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Download, ExternalLink, Share, Smartphone, WifiOff, X } from 'lucide-react';
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall';
 
@@ -41,14 +42,20 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
         <span>{compact ? 'Install' : 'Install App'}</span>
       </button>
 
-      {showGuide && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="pwa-install-title"
-        >
-          <div className="w-full max-w-sm rounded-2xl bg-[#0A1222] border border-[#00D9FF]/30 p-5 text-left shadow-2xl">
+      {showGuide &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="pwa-install-title"
+            onClick={() => setShowGuide(false)}
+          >
+            <div
+              className="w-full max-w-sm rounded-2xl bg-[#0A1222] border border-[#00D9FF]/30 p-5 text-left shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2.5">
                 <div className="w-9 h-9 rounded-xl bg-[#00D9FF]/15 border border-[#00D9FF]/30 flex items-center justify-center shrink-0">
@@ -115,8 +122,9 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ compact = fa
               Got it
             </button>
           </div>
-        </div>
-      )}
+        </div>,
+          document.body
+        )}
     </>
   );
 };

@@ -2566,7 +2566,7 @@ async function startServer() {
   app.use(express.json({ limit: '15mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', hasGeminiKey: Boolean(process.env.GEMINI_API_KEY) });
+    res.json({ status: 'ok', runtime: 'node-express', hasGeminiKey: Boolean(process.env.GEMINI_API_KEY) });
   });
 
   app.get(['/api/pluto/providers', '/api/jarvis/providers'], (_req, res) => {

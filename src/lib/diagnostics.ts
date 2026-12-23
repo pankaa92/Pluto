@@ -257,7 +257,7 @@ export function diagnoseLocally(events: DiagnosticEvent[] = getDiagnosticEvents(
       file: 'wrangler.toml / Cloudflare Dashboard',
       area: 'Variables and Secrets (Production)',
       reason: 'Missing GEMINI_API_KEY secret in worker runtime.',
-      suggestedCheck: 'Add GEMINI_API_KEY as a Secret under Workers & Pages → pluto-personal-ai → Settings → Variables and Secrets, then Save & Deploy.',
+      suggestedCheck: 'Add GEMINI_API_KEY as a Secret under Workers & Pages → pluto → Settings → Variables and Secrets (NOT Builds), then Deploy.',
     });
     pushFix({
       file: 'worker/index.ts',

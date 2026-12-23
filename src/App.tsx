@@ -24,6 +24,10 @@ import { useJarvisStore } from './hooks/useJarvisStore';
 import { signOutJarvis } from './lib/firebase';
 import { probeDesktopAgent } from './lib/desktopAgentBridge';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import {
+  SystemReadinessBadge,
+  useSystemReadiness,
+} from './components/SystemReadinessBadge';
 import type { CoreState, NavSection } from './types/jarvis';
 
 const SECTION_TITLES: Record<NavSection, string> = {
@@ -63,6 +67,7 @@ function JarvisShell() {
   const [mobileStatusOpen, setMobileStatusOpen] = useState(false);
   const [quickQuery, setQuickQuery] = useState('');
   const [clockNow, setClockNow] = useState(() => new Date());
+  const readiness = useSystemReadiness(Boolean(store.user), micStatus);
 
   useEffect(() => {
     const id = setInterval(() => setClockNow(new Date()), 1000);
@@ -219,6 +224,11 @@ function JarvisShell() {
         </span>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          <SystemReadinessBadge
+            readiness={readiness}
+            compact
+            onOpenSettings={() => setSection('settings')}
+          />
           <PWAInstallButton compact />
           <button
             type="button"
@@ -285,6 +295,10 @@ function JarvisShell() {
                 className="w-52 xl:w-60 pl-8 pr-3 py-1.5 rounded-lg bg-[#0A1324] border border-[#00D9FF]/18 text-xs text-[#F3F8FF] placeholder-[#91A5BE]/70 focus:outline-none focus:border-[#00D9FF]/55 transition-colors"
               />
             </form>
+            <SystemReadinessBadge
+              readiness={readiness}
+              onOpenSettings={() => setSection('settings')}
+            />
             <PWAInstallButton />
             <button
               type="button"
