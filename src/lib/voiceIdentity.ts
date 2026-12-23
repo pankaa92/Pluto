@@ -371,7 +371,14 @@ export async function extractVoiceprintFromBlob(blob: Blob): Promise<VoiceFinger
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return null;
     ctx = new AudioCtx();
-    const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+    const decodePromise = ctx.decodeAudioData(arrayBuffer.slice(0));
+    const decoded = await Promise.race<AudioBuffer | null>([
+      decodePromise,
+      new Promise<null>((resolve) => {
+        setTimeout(() => resolve(null), 2500);
+      }),
+    ]);
+    if (!decoded) return null;
     const channelData = decoded.getChannelData(0);
     return extractVoiceprintFromSamples(channelData, decoded.sampleRate);
   } catch {

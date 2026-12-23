@@ -324,6 +324,30 @@ function isMobileBrowser(): boolean {
   );
 }
 
+/**
+ * Resume an AudioContext with a strict timeout.
+ * Outside a direct user gesture (such as Turn 2 auto-listen inside setTimeout or iframes),
+ * native ctx.resume() can stay pending forever instead of rejecting.
+ */
+async function resumeAudioCtxSafe(ctx: AudioContext, timeoutMs = 450): Promise<boolean> {
+  if (ctx.state === 'running') return true;
+  if (ctx.state === 'closed') return false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      ctx.resume().catch(() => {}),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } catch {
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  return (ctx.state as AudioContextState) === 'running';
+}
+
 function playTurnHandoffChime() {
   try {
     const ctx = new AudioContext();
@@ -1071,6 +1095,10 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
   const bargeInRecRef = useRef<{ stop: () => void; abort?: () => void } | null>(null);
   const bargeInTextRef = useRef('');
   const pendingSeedTranscriptRef = useRef('');
+  const captureSeqRef = useRef(0);
+  const captureStartedAtRef = useRef(0);
+  const maxCaptureTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const idleCaptureTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const liveWsRef = useRef<WebSocket | null>(null);
   const liveMicStreamRef = useRef<MediaStream | null>(null);
@@ -1244,29 +1272,20 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
   };
 
   const getOrOpenMicStream = async (): Promise<MediaStream> => {
-    const mobile = isMobileBrowser();
-    if (!mobile) {
-      const existing = warmMicStreamRef.current;
-      // Only reuse a warm mic track when it is genuinely live AND unmuted (OSes mute idle tracks after TTS)
-      if (existing && existing.getAudioTracks().some((t) => t.readyState === 'live' && !t.muted)) {
-        return existing;
-      }
-      if (existing) {
-        existing.getTracks().forEach((t) => t.stop());
-        warmMicStreamRef.current = null;
-      }
+    // Always acquire a fresh mic track for each capture turn.
+    // Reusing a warm MediaStream across MediaRecorder instances can silently yield muted/empty
+    // audio buffers on Chrome, mobile WebViews, and sandboxed preview iframes after Turn 1.
+    if (warmMicStreamRef.current) {
+      warmMicStreamRef.current.getTracks().forEach((t) => t.stop());
+      warmMicStreamRef.current = null;
     }
-    const stream = await navigator.mediaDevices.getUserMedia({
+    return navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
         noiseSuppression: true,
         autoGainControl: true,
       },
     });
-    if (!mobile && liveDialogueRef.current) {
-      warmMicStreamRef.current = stream;
-    }
-    return stream;
   };
 
   const isLikelySelfEcho = (heard: string, spoken: string): boolean => {
@@ -1435,7 +1454,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         if (!bargeInActiveRef.current) return;
         const ctx = new AudioContext();
         if (ctx.state === 'suspended') {
-          await ctx.resume().catch(() => {});
+          await resumeAudioCtxSafe(ctx, 450);
         }
         if (!bargeInActiveRef.current) {
           ctx.close().catch(() => {});
@@ -1796,7 +1815,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       playCtx = new AudioContext({ sampleRate: 24000 });
       playAudioCtxRef.current = playCtx;
       if (playCtx.state === 'suspended') {
-        await playCtx.resume().catch(() => {});
+        await resumeAudioCtxSafe(playCtx, 550);
       }
       if ((playCtx.state as AudioContextState) !== 'running') {
         throw new Error('AudioContext suspended by browser autoplay policy');
@@ -2011,14 +2030,12 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       if (ackDone) return;
       ackDone = true;
       setAudioLevel(0.1);
-      // On mobile, let the OS audio route switch cleanly from TTS playback back to microphone capture
-      if (isMobileDevice) {
-        setTimeout(() => {
+      // Allow brief speaker-tail settle on both mobile and desktop so wake acknowledgement never leaks into calibration
+      setTimeout(() => {
+        if (!userStoppedCaptureRef.current && !isSubmittingRef.current) {
           void startVoiceCaptureRef.current();
-        }, 180);
-      } else {
-        void startVoiceCaptureRef.current();
-      }
+        }
+      }, isMobileDevice ? 300 : 140);
     };
     if (!speakWithBrowserFallback(ackText, finishInstantAck, isMobileDevice ? 1600 : 4500)) {
       finishInstantAck();
@@ -2127,7 +2144,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           sharedCtx = new AudioContext({ sampleRate: 24000 });
           playAudioCtxRef.current = sharedCtx;
           if (sharedCtx.state === 'suspended') {
-            await sharedCtx.resume().catch(() => {});
+            await resumeAudioCtxSafe(sharedCtx, 550);
           }
           if ((sharedCtx.state as AudioContextState) !== 'running') {
             sharedCtx.close().catch(() => {});
@@ -2476,7 +2493,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                   sharedCtx = new AudioContext({ sampleRate: 24000 });
                   playAudioCtxRef.current = sharedCtx;
                   if (sharedCtx.state === 'suspended') {
-                    await sharedCtx.resume().catch(() => {});
+                    await resumeAudioCtxSafe(sharedCtx, 550);
                   }
                   if ((sharedCtx.state as AudioContextState) !== 'running') {
                     throw new Error('AudioContext suspended');
@@ -3036,9 +3053,20 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
 
   const cleanupMicStream = (releaseWarm = false) => {
     cancelAnimationFrame(rafRef.current);
+    if (maxCaptureTimerRef.current) {
+      clearTimeout(maxCaptureTimerRef.current);
+      maxCaptureTimerRef.current = null;
+    }
+    if (idleCaptureTimerRef.current) {
+      clearTimeout(idleCaptureTimerRef.current);
+      idleCaptureTimerRef.current = null;
+    }
     isCapturingRef.current = false;
+    captureStartedAtRef.current = 0;
+    mediaRecorderRef.current = null;
     if (activeSpeechRecRef.current) {
       try {
+        (activeSpeechRecRef.current as { abort?: () => void }).abort?.();
         activeSpeechRecRef.current.stop();
       } catch {
         // ignore
@@ -3046,13 +3074,15 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       activeSpeechRecRef.current = null;
     }
     if (streamRef.current) {
-      if (releaseWarm || isMobileBrowser() || !liveDialogueRef.current || userStoppedCaptureRef.current) {
-        streamRef.current.getTracks().forEach((t) => t.stop());
-        if (warmMicStreamRef.current === streamRef.current) {
-          warmMicStreamRef.current = null;
-        }
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      if (warmMicStreamRef.current === streamRef.current) {
+        warmMicStreamRef.current = null;
       }
       streamRef.current = null;
+    }
+    if (releaseWarm && warmMicStreamRef.current) {
+      warmMicStreamRef.current.getTracks().forEach((t) => t.stop());
+      warmMicStreamRef.current = null;
     }
     if (audioCtxRef.current) {
       audioCtxRef.current.close().catch(() => {});
@@ -3069,8 +3099,23 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     } else {
       cancelVoiceDiscardRef.current = false;
     }
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
-      mediaRecorderRef.current.stop();
+    const rec = mediaRecorderRef.current;
+    if (rec && rec.state === 'recording') {
+      try {
+        if (typeof rec.requestData === 'function') {
+          try {
+            rec.requestData();
+          } catch {
+            // ignore
+          }
+        }
+        rec.stop();
+      } catch {
+        cleanupMicStream(manual);
+        if (submitIfSpoken || !manual) {
+          setCoreState('idle');
+        }
+      }
     } else {
       cleanupMicStream(manual);
       if (submitIfSpoken || !manual) {
@@ -3080,8 +3125,34 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
   };
 
   const startVoiceCapture = async () => {
-    if (isCapturingRef.current) return;
+    if (isCapturingRef.current) {
+      const rec = mediaRecorderRef.current;
+      const ageMs = captureStartedAtRef.current ? Date.now() - captureStartedAtRef.current : 0;
+      // Auto-recover if a previous capture flag stayed stuck without an actively recording MediaRecorder
+      if ((!rec || rec.state !== 'recording') && ageMs > 4000) {
+        recordDiagnostic({
+          category: 'voice',
+          severity: 'warning',
+          code: 'CaptureStuckRecovered',
+          message: `Recovered stuck capture state after ${ageMs}ms (recorder=${rec?.state || 'none'}).`,
+          source: 'CommandCenter.tsx:startVoiceCapture',
+        });
+        cleanupMicStream(true);
+      } else {
+        recordDiagnostic({
+          category: 'voice',
+          severity: 'info',
+          code: 'CaptureBusySkipped',
+          message: `Skipped overlapping startVoiceCapture (recorder=${rec?.state || 'starting'}, ageMs=${ageMs}).`,
+          source: 'CommandCenter.tsx:startVoiceCapture',
+        });
+        return;
+      }
+    }
+
+    const myCaptureSeq = ++captureSeqRef.current;
     isCapturingRef.current = true;
+    captureStartedAtRef.current = Date.now();
     stopBargeInListener();
     setShowChatInterface(false);
     userStoppedCaptureRef.current = false;
@@ -3093,6 +3164,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     setError(null);
     // Keep coreState out of 'idle' during handoff so wake-word SpeechRecognition never collides with mic open
     stopAudioPlayback(true);
+    setSpokenStatus('Listening… speak now.');
     setCoreState('listening');
 
     const isMobileDevice =
@@ -3108,7 +3180,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         // ignore
       }
       wakeRecRef.current = null;
-      await new Promise((r) => setTimeout(r, isMobileDevice ? 260 : 60));
+      await new Promise((r) => setTimeout(r, isMobileDevice ? 260 : 80));
+      if (captureSeqRef.current !== myCaptureSeq) return;
     }
 
     let hasSpokenEnergy = Boolean(seededText);
@@ -3124,30 +3197,42 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       );
 
     try {
-      const reusedWarm = Boolean(
-        !isMobileDevice &&
-          warmMicStreamRef.current &&
-          warmMicStreamRef.current.getAudioTracks().some((t) => t.readyState === 'live' && !t.muted)
-      );
+      const reusedWarm = false;
       let stream: MediaStream;
       try {
         stream = await getOrOpenMicStream();
       } catch (micErr) {
         const errName = (micErr as { name?: string } | undefined)?.name || '';
-        // On Android/iOS, the mic may briefly report busy right after wake SpeechRecognition stops — retry once
+        // On Android/iOS or right after wake SpeechRecognition stops, the mic may briefly report busy — retry once
         if (
           errName === 'NotReadableError' ||
           errName === 'AbortError' ||
           errName === 'TrackStartError'
         ) {
           await new Promise((r) => setTimeout(r, 380));
+          if (captureSeqRef.current !== myCaptureSeq) return;
           stream = await getOrOpenMicStream();
         } else {
           throw micErr;
         }
       }
+      if (captureSeqRef.current !== myCaptureSeq) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      const track = stream.getAudioTracks()[0];
+      if (track && (track.muted || track.readyState !== 'live')) {
+        recordDiagnostic({
+          category: 'voice',
+          severity: 'warning',
+          code: 'MicTrackNotLive',
+          message: `Audio track opened in state=${track.readyState}, muted=${track.muted}, label=${track.label || 'default'}.`,
+          source: 'CommandCenter.tsx:startVoiceCapture',
+        });
+      }
       streamRef.current = stream;
       setMicStatus('active');
+      setSpokenStatus('Listening… speak now.');
       setCoreState('listening');
 
       // Run browser live SpeechRecognition in parallel on desktop only — on mobile Android/iOS, running
@@ -3169,7 +3254,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           interimResults: boolean;
           lang: string;
           onresult: ((ev: { results: ArrayLike<RecRes> }) => void) | null;
-          onerror: (() => void) | null;
+          onerror: ((ev?: unknown) => void) | null;
           start: () => void;
           stop: () => void;
         };
@@ -3182,6 +3267,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           activeSpeechRecRef.current = rec;
 
           rec.onresult = (ev) => {
+            if (captureSeqRef.current !== myCaptureSeq) return;
             let full = '';
             let lastFinal = false;
             let lastConfidence: number | undefined;
@@ -3225,14 +3311,25 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               if (lastFinal) {
                 const waitMs = endsWithConnector(cleaned) ? 680 : 340;
                 finalFinishTimer = setTimeout(() => {
-                  stopVoiceCapture();
+                  if (captureSeqRef.current === myCaptureSeq) {
+                    stopVoiceCapture();
+                  }
                 }, waitMs);
               }
             }
           };
 
-          rec.onerror = () => {
-            // Direct audio streaming handles voice cleanly when browser speech recognition is unavailable
+          rec.onerror = (ev: unknown) => {
+            const code = (ev as { error?: string } | undefined)?.error || 'unknown';
+            if (code !== 'no-speech' && code !== 'aborted') {
+              recordDiagnostic({
+                category: 'voice',
+                severity: 'info',
+                code: `SpeechRec_${code}`,
+                message: `Desktop SpeechRecognition reported "${code}"; continuing with direct audio capture.`,
+                source: 'CommandCenter.tsx:startVoiceCapture',
+              });
+            }
           };
 
           rec.start();
@@ -3267,15 +3364,24 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         recorder = new MediaRecorder(stream);
       }
       const mimeType = recorder.mimeType || chosenMimeType || (isMobileDevice ? 'audio/mp4' : 'audio/webm');
+      const localChunks: Blob[] = [];
       mediaRecorderRef.current = recorder;
-      audioChunksRef.current = [];
+      audioChunksRef.current = localChunks;
 
       recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) audioChunksRef.current.push(e.data);
+        if (e.data.size > 0) localChunks.push(e.data);
       };
 
-      recorder.onerror = () => {
+      recorder.onerror = (ev) => {
         if (finalFinishTimer) clearTimeout(finalFinishTimer);
+        if (captureSeqRef.current !== myCaptureSeq) return;
+        recordDiagnostic({
+          category: 'voice',
+          severity: 'warning',
+          code: 'MediaRecorderError',
+          message: `MediaRecorder error during capture: ${(ev as { error?: { name?: string; message?: string } })?.error?.name || 'unknown'}`,
+          source: 'CommandCenter.tsx:recorder.onerror',
+        });
         cleanupMicStream();
         setMicStatus('ready');
         setCoreState('idle');
@@ -3283,6 +3389,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
 
       recorder.onstop = async () => {
         if (finalFinishTimer) clearTimeout(finalFinishTimer);
+        if (captureSeqRef.current !== myCaptureSeq) return;
         const instantText = liveTranscriptRef.current.trim();
         cleanupMicStream();
         setMicStatus('ready');
@@ -3293,7 +3400,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           return;
         }
 
-        const blob = new Blob(audioChunksRef.current, { type: mimeType });
+        const blob = new Blob(localChunks, { type: mimeType });
 
         // Identify speaker locally from encrypted acoustic voiceprint using configurable thresholds
         const detectSpeaker = async (spokenTextHint = ''): Promise<ActiveSpeakerInfo | undefined> => {
@@ -3471,19 +3578,19 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           return;
         }
 
-        const requiredPeak = Math.max(12, calibratedFloor * 1.65);
-        const requiredRms = Math.max(0.012, rmsFloor * 2.15);
-        // When mobile AudioContext VAD stayed suspended (common after wake-word without a fresh tap),
-        // let the recorded audio reach the server where [SILENT] + phantom-audio guards safely filter silence
+        const requiredPeak = Math.max(7, calibratedFloor * 1.2);
+        const requiredRms = Math.max(0.005, rmsFloor * 1.3);
+        const detectedAnySignal =
+          hasSpokenEnergy || peakVoiceAvg >= requiredPeak || peakRms >= requiredRms;
+        // Let any real captured audio above minimal floor reach the server, where [SILENT] +
+        // phantom-audio guards accurately filter silence/noise without dropping real Hinglish speech.
         const rejectAsSilence = vadSuspended
-          ? blob.size < 4500
-          : !hasSpokenEnergy ||
-            (peakVoiceAvg < requiredPeak && peakRms < requiredRms) ||
-            blob.size < 4500;
+          ? blob.size < 3500
+          : blob.size < 3500 || !detectedAnySignal;
         if (rejectAsSilence) {
           recordDiagnostic({
             category: 'voice',
-            severity: 'info',
+            severity: 'warning',
             code: vadSuspended ? 'VadSuspendedSmallBlob' : 'TurnSilenceRejected',
             message: `Rejected turn as silence (size=${blob.size}, peak=${peakVoiceAvg.toFixed(1)}/${requiredPeak.toFixed(1)}, rms=${peakRms.toFixed(4)}/${requiredRms.toFixed(4)}, energy=${hasSpokenEnergy}, vadSuspended=${vadSuspended})`,
             source: 'CommandCenter.tsx:recorder.onstop',
@@ -3491,14 +3598,22 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           silentRetryCountRef.current = 0;
           setSpokenStatus(
             settings.wakeWordEnabled
-              ? 'No speech heard — click Talk to PLUTO or say "Hey PLUTO" anytime.'
-              : 'No speech heard — click Talk to PLUTO or type below.'
+              ? `Didn't catch any audio (mic level ${peakVoiceAvg.toFixed(0)}). Speak closer or tap Talk to PLUTO.`
+              : `Didn't catch any audio (mic level ${peakVoiceAvg.toFixed(0)}). Tap Talk to PLUTO or type below.`
           );
           setCoreState('idle');
           return;
         }
 
         // Send captured voice directly into streaming chat in ONE request instead of waiting for /transcribe first
+        recordDiagnostic({
+          category: 'voice',
+          severity: 'info',
+          code: 'TurnAudioSent',
+          message: `Sending audio turn (size=${blob.size}, mime=${mimeType}, peak=${peakVoiceAvg.toFixed(1)}, rms=${peakRms.toFixed(4)}, energy=${hasSpokenEnergy}, vadSuspended=${vadSuspended})`,
+          source: 'CommandCenter.tsx:recorder.onstop',
+        });
+        setSpokenStatus('Understanding what you said…');
         setCoreState('thinking');
         try {
           const [base64, detectedSpeaker] = await Promise.all([
@@ -3522,27 +3637,62 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
 
       recorder.start(140);
 
+      // Hard safety watchdog guarantees recording can never wedge forever even if rAF is throttled in an iframe
+      if (maxCaptureTimerRef.current) clearTimeout(maxCaptureTimerRef.current);
+      maxCaptureTimerRef.current = setTimeout(() => {
+        if (mediaRecorderRef.current === recorder && recorder.state === 'recording') {
+          recordDiagnostic({
+            category: 'voice',
+            severity: 'info',
+            code: 'MaxCaptureWatchdog',
+            message: 'Auto-stopped voice capture after 20s safety cap.',
+            source: 'CommandCenter.tsx:startVoiceCapture',
+          });
+          stopVoiceCapture();
+        }
+      }, 20000);
+
       // Dual-band speech-vs-click acoustic VAD with 120Hz high-pass filter & ambient noise calibration
       const audioCtx = new AudioContext();
-      if (audioCtx.state === 'suspended') {
-        await audioCtx.resume().catch(() => {});
+      let isAudioCtxRunning = audioCtx.state === 'running';
+      if (!isAudioCtxRunning && audioCtx.state === 'suspended') {
+        isAudioCtxRunning = await resumeAudioCtxSafe(audioCtx, 450);
       }
-      vadSuspended = audioCtx.state !== 'running';
+      if (captureSeqRef.current !== myCaptureSeq || recorder.state !== 'recording') {
+        audioCtx.close().catch(() => {});
+        return;
+      }
+      vadSuspended = !isAudioCtxRunning;
       audioCtxRef.current = audioCtx;
       if (vadSuspended) {
+        recordDiagnostic({
+          category: 'voice',
+          severity: 'info',
+          code: 'VadAudioCtxSuspended',
+          message: `AudioContext stayed ${audioCtx.state} on capture; using timed recording fallback.`,
+          source: 'CommandCenter.tsx:startVoiceCapture',
+        });
         setSpokenStatus('Listening… speak now (tap orb when done).');
-        const mobileFallbackStopTimer = setTimeout(() => {
+        if (idleCaptureTimerRef.current) clearTimeout(idleCaptureTimerRef.current);
+        idleCaptureTimerRef.current = setTimeout(() => {
           if (mediaRecorderRef.current === recorder && recorder.state === 'recording') {
             stopVoiceCapture();
           }
         }, 6000);
-        const prevOnStop = recorder.onstop;
-        recorder.onstop = function (ev) {
-          clearTimeout(mobileFallbackStopTimer);
-          if (typeof prevOnStop === 'function') prevOnStop.call(this, ev);
-        };
         return;
       }
+      // Backup timer in case requestAnimationFrame is throttled while browser/iframe is unfocused
+      if (idleCaptureTimerRef.current) clearTimeout(idleCaptureTimerRef.current);
+      idleCaptureTimerRef.current = setTimeout(() => {
+        if (
+          mediaRecorderRef.current === recorder &&
+          recorder.state === 'recording' &&
+          !hasSpokenEnergy &&
+          liveTranscriptRef.current.trim().length < 2
+        ) {
+          stopVoiceCapture();
+        }
+      }, 11500);
       const source = audioCtx.createMediaStreamSource(stream);
       const highpass = audioCtx.createBiquadFilter();
       highpass.type = 'highpass';
@@ -3584,7 +3734,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       const MAX_IDLE_LISTEN_MS = 10000;
 
       const updateMeter = () => {
-        if (recorder.state !== 'recording') return;
+        if (captureSeqRef.current !== myCaptureSeq || recorder.state !== 'recording') return;
         analyser.getByteFrequencyData(buffer);
         analyser.getFloatTimeDomainData(timeDomainBuf);
 
@@ -3618,52 +3768,53 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         setAudioLevel(Math.min(1, Math.max(voiceAvg / 65, rms * 5.5)));
 
         const now = Date.now();
-        if (now - startedAt < CALIBRATION_MS) {
+        const CALIBRATION_MS_CHECK = reusedWarm ? 110 : 180;
+        if (now - startedAt < CALIBRATION_MS_CHECK) {
           floorSum += voiceAvg;
           rmsSum += rms;
           floorSamples += 1;
           // Cap noise-floor calibration so Turn-1 TTS echo tail or chime never locks out normal Turn-2 speech
-          calibratedFloor = Math.min(12, Math.max(4, floorSum / floorSamples));
-          rmsFloor = Math.min(0.009, Math.max(0.003, rmsSum / floorSamples));
+          calibratedFloor = Math.min(10, Math.max(3, floorSum / floorSamples));
+          rmsFloor = Math.min(0.007, Math.max(0.002, rmsSum / floorSamples));
           rafRef.current = requestAnimationFrame(updateMeter);
           return;
         }
 
-        const activeThreshold = Math.max(10, calibratedFloor * 1.55);
-        const rmsThreshold = Math.max(0.01, rmsFloor * 1.9);
-        // Reject sharp mouse clicks, desk taps, and mechanical keystrokes via crest factor + ZCR + 4.2-9kHz click band
-        const isImpulsiveClick = crestFactor > 5.8 || zcr > 0.26 || clickAvg > voiceAvg * 0.9;
+        // Always track peak raw acoustic levels so normal/soft speech is never discarded by strict click checks
+        if (voiceAvg > peakVoiceAvg) peakVoiceAvg = voiceAvg;
+        if (rms > peakRms) peakRms = rms;
+
+        const activeThreshold = Math.max(8, calibratedFloor * 1.35);
+        const rmsThreshold = Math.max(0.006, rmsFloor * 1.45);
+        // Reject only sharp impulsive mouse clicks/keystrokes while allowing consonants & Hinglish sibilants
+        const isImpulsiveClick = crestFactor > 8.5 || zcr > 0.36 || clickAvg > voiceAvg * 1.35;
         const isSpeechLikeFrame =
           !isImpulsiveClick &&
-          rms > rmsThreshold &&
-          voiceAvg > activeThreshold &&
-          voiceAvg > clickAvg * 1.25;
+          (rms > rmsThreshold || voiceAvg > activeThreshold) &&
+          voiceAvg > Math.max(5, clickAvg * 0.85);
 
         if (isSpeechLikeFrame) {
           if (speechStreakStartAt === null) {
             speechStreakStartAt = now;
           }
-          if (voiceAvg > peakVoiceAvg) peakVoiceAvg = voiceAvg;
-          if (rms > peakRms) peakRms = rms;
-          // Reject isolated <220ms mouse clicks / taps / coughs; only sustained vocal energy marks real speech
-          if (now - speechStreakStartAt >= MIN_SUSTAINED_STREAK_MS) {
+          if (now - speechStreakStartAt >= 110) {
             hasSpokenEnergy = true;
           }
           lastSoundAt = now;
         } else {
           if (speechStreakStartAt !== null) {
             const streakLen = now - speechStreakStartAt;
-            if (streakLen >= 120) {
+            if (streakLen >= 70) {
               totalSustainedVoiceMs += streakLen;
-              if (totalSustainedVoiceMs >= 260) {
+              if (totalSustainedVoiceMs >= 140) {
                 hasSpokenEnergy = true;
               }
             }
             speechStreakStartAt = null;
           }
           // Adapt ambient noise floor steadily without letting it drift out of human speech range
-          calibratedFloor = Math.min(14, Math.max(4, calibratedFloor * 0.94 + voiceAvg * 0.06));
-          rmsFloor = Math.min(0.011, Math.max(0.003, rmsFloor * 0.94 + rms * 0.06));
+          calibratedFloor = Math.min(12, Math.max(3, calibratedFloor * 0.94 + voiceAvg * 0.06));
+          rmsFloor = Math.min(0.009, Math.max(0.002, rmsFloor * 0.94 + rms * 0.06));
 
           const dynamicSilenceMs = endsWithConnector(liveTranscriptRef.current)
             ? 1300
@@ -3910,7 +4061,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       .then(async () => {
         if (livePlayCtxRef.current !== ctx || (ctx.state as AudioContextState) === 'closed') return;
         if (ctx.state === 'suspended') {
-          await ctx.resume().catch(() => {});
+          await resumeAudioCtxSafe(ctx, 500);
         }
         if (livePlayCtxRef.current === ctx && (ctx.state as AudioContextState) !== 'closed') {
           scheduleLivePcm24kOnCtx(ctx, b64);
@@ -4051,7 +4202,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
 
       const micCtx = new AudioContext();
       if (micCtx.state === 'suspended') {
-        await micCtx.resume().catch(() => {});
+        await resumeAudioCtxSafe(micCtx, 500);
       }
       liveMicCtxRef.current = micCtx;
       const source = micCtx.createMediaStreamSource(micStream);
@@ -5038,7 +5189,9 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           coreState === 'listening' ||
           coreState === 'identifying' ||
           coreState === 'interrupted' ||
-          liveStreamStatus !== 'off')
+          coreState === 'thinking' ||
+          liveStreamStatus !== 'off' ||
+          /didn't catch|no speech|could not|unavailable|stopped|timed out|denied/i.test(spokenStatus))
       ? spokenStatus
       : coreState === 'listening'
       ? 'Listening… speak naturally in Hinglish or English.'
