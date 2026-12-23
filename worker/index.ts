@@ -69,7 +69,7 @@ const IMPLICIT_ATTRIBUTE_FOLLOWUP_RE =
   /^\s*(?:and\s+|aur\s+|what\s+about\s+|how\s+about\s+|how\s+is\s+|how\s+much\s+|how\s+long\s+|iska\s+|uska\s+|total\s+|average\s+|approx\s+|kitna\s+|kitne\s+|kitni\s+)?(?:price|cost|rate|budget|kharcha|fees?|salary|fare|rent|kitna|kitne|kitni|battery(?:\s+life|\s+backup)?|camera(?:\s+quality)?|display|screen|sound|audio|ram|storage|processor|chip|performance|gaming|heating|build(?:\s+quality)?|design|mileage|range|speed|size|weight|timing|timings|time|duration|distance|location|address|route|weather|mausam|menu|recipe|ingredients?|calories|protein|reviews?|rating|specs?|features?|warranty|delivery|booking|steps?|tips?|deadline|meaning|matlab|fix|why|kyun|how|kaise|when|kab|where|kahan|kaunsa|kaunsi)(?:\s+(?:kya|hai|hain|hoga|hogi|kaisa|kaisi|kaise|lagega|lagegi|lagenge|aayega|aayegi|padega|padegi|milega|milegi|chalta|chalti|deti|deta|rahega|rahegi|batao|bataiye|in\s+india|india\s+mein|ka|ki|ke|lag|raha|rahi|rahe|mein|me|kitna|kitni|kitne))*\s*[?？!.]*\s*$/i;
 
 const MISSING_GEMINI_KEY_ERROR =
-  'GEMINI_API_KEY is not configured in Cloudflare Runtime Variables & Secrets (Production). Add it under Worker "pluto-personal-ai" → Settings → Variables and Secrets (not Build variables), redeploy, and verify /api/health shows hasGeminiKey: true.';
+  'GEMINI_API_KEY is not configured in Cloudflare Runtime Variables & Secrets (Production). Open your Worker → Settings → Variables and Secrets (NOT Builds), add GEMINI_API_KEY as a Secret, deploy, and verify /api/health shows hasGeminiKey: true.';
 
 function getGeminiKey(env: CfEnv): string {
   return typeof env.GEMINI_API_KEY === 'string' ? env.GEMINI_API_KEY.trim() : '';
@@ -200,11 +200,28 @@ function sanitizeForbiddenUserWords(text: string, bannedWords: string[]): string
 }
 
 function isSilentMarkerText(raw: string): boolean {
-  const s = raw.trim();
-  if (!s) return true;
+  const s = raw.replace(/\s+/g, ' ').trim();
+  // Never treat empty/whitespace chunks as silence — a leading newline chunk from Gemini used to abort valid replies!
+  if (!s) return false;
   return (
     /^(?:\[|\()?\s*\d{1,2}:\d{2}(?::\d{2})?(?:\s*[-–]\s*\d{1,2}:\d{2}(?::\d{2})?)?\s*(?:\]|\))?[.!?।]*$/.test(s) ||
-    /^(?:[[(<]?\s*(?:silent|silence|inaudible|unintelligible|no\s+speech|no\s+audio)\s*[\])>]?[.!?\s]*)+$/i.test(s)
+    /^(?:[[(<]?\s*(?:SILENT|SILENCE|NOISE|NONE|EMPTY|INVISIBLE|MUTED|INAUDIBLE|UNINTELLIGIBLE|NO\s+SPEECH|NO\s+AUDIO|BACKGROUND\s+NOISE|MUSIC|APPLAUSE|BREATHING|STATIC|CLICKS?)\s*[\])>]?[\s.,!?;:।\-]*)+$/i.test(
+      s
+    )
+  );
+}
+
+function couldBeSilentOrHeaderPrefix(raw: string): boolean {
+  const t = raw.trimStart().toLowerCase();
+  if (!t) return true;
+  if (t.startsWith('[') || t.startsWith('(') || /^\d/.test(t)) return true;
+  if (isSilentMarkerText(t)) return true;
+  return (
+    'silent'.startsWith(t) ||
+    'silence'.startsWith(t) ||
+    'no speech'.startsWith(t) ||
+    'no audio'.startsWith(t) ||
+    'background noise'.startsWith(t)
   );
 }
 
@@ -320,9 +337,11 @@ function buildPromptContext(body: Record<string, unknown>) {
   const rawUserName = typeof body.userName === 'string' ? body.userName.trim() : '';
   const operatorName = rawUserName ? rawUserName.split(/\s+/)[0] : 'Operator';
   const audioBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64 : undefined;
-  const audioMimeType = typeof body.audioMimeType === 'string' ? body.audioMimeType : 'audio/webm';
+  const rawAudioMime = typeof body.audioMimeType === 'string' ? body.audioMimeType : 'audio/webm';
+  const audioMimeType = rawAudioMime.split(';')[0].trim() || 'audio/webm';
   const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64 : undefined;
-  const imageMimeType = typeof body.imageMimeType === 'string' ? body.imageMimeType : 'image/jpeg';
+  const rawImageMime = typeof body.imageMimeType === 'string' ? body.imageMimeType : 'image/jpeg';
+  const imageMimeType = rawImageMime.split(';')[0].trim() || 'image/jpeg';
   const hasInlineAudio = Boolean(audioBase64);
   const fromVoice = Boolean(body.fromVoice) || hasInlineAudio;
 
@@ -548,10 +567,20 @@ ${speakerBlock}${standingBlock}
 - Never claim an action completed unless you called its tool this turn. Never store passwords or secrets.`;
 
   const keptHistory = topicShifted ? [] : history.slice(-6);
-  const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = keptHistory.map((h) => ({
-    role: h.role === 'assistant' ? 'model' : 'user',
-    parts: [{ text: String(h.content || '') }],
-  }));
+  const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [];
+  for (const h of keptHistory) {
+    const role = h.role === 'assistant' ? 'model' : 'user';
+    const text = String(h.content || '').trim();
+    if (!text) continue;
+    // Gemini REST API rejects histories starting with role="model" or consecutive identical roles
+    if (contents.length === 0 && role === 'model') continue;
+    const prev = contents[contents.length - 1];
+    if (prev && prev.role === role) {
+      prev.parts.push({ text });
+    } else {
+      contents.push({ role, parts: [{ text }] });
+    }
+  }
 
   const userParts: Array<Record<string, unknown>> = [];
   if (imageBase64) {
@@ -567,7 +596,12 @@ ${speakerBlock}${standingBlock}
   } else {
     userParts.push({ text: message });
   }
-  contents.push({ role: 'user', parts: userParts });
+  // Ensure the final turn is cleanly alternating user input
+  if (contents.length > 0 && contents[contents.length - 1].role === 'user') {
+    contents[contents.length - 1].parts.push(...userParts);
+  } else {
+    contents.push({ role: 'user', parts: userParts });
+  }
 
   return {
     message,
@@ -663,7 +697,15 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
             }),
           });
           if (!upstream.ok || !upstream.body) {
-            if (upstream.status === 429 || upstream.status === 503 || upstream.status === 404) {
+            if (
+              upstream.status === 404 ||
+              upstream.status === 408 ||
+              upstream.status === 429 ||
+              upstream.status === 500 ||
+              upstream.status === 502 ||
+              upstream.status === 503 ||
+              upstream.status === 504
+            ) {
               continue;
             }
             const errText = await upstream.text().catch(() => 'Gemini API error');
@@ -673,6 +715,45 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
           const reader = upstream.body.getReader();
           const decoder = new TextDecoder();
           let buf = '';
+
+          const emitDelta = (text: string) => {
+            if (!text) return;
+            if (ttftMs === null) ttftMs = Date.now() - startedAt;
+            fullText += text;
+            send({ delta: text });
+          };
+
+          const handleHeardCandidate = (heard: string, rest: string) => {
+            const heardNorm = heard
+              .toLowerCase()
+              .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+              .replace(/\s+/g, ' ')
+              .trim();
+            const isRepeatedHistory =
+              ctx.hasInlineAudio &&
+              !ctx.message.trim() &&
+              heardNorm.length >= 10 &&
+              ctx.recentUserNorms.includes(heardNorm);
+            if (
+              !heard ||
+              isSilentMarkerText(heard) ||
+              /^(click|clicks|static)$/i.test(heard) ||
+              (ctx.hasInlineAudio && !ctx.message.trim() && isPhantomAudioHallucination(heard)) ||
+              isRepeatedHistory
+            ) {
+              isSilent = true;
+            } else if (isStopVoiceIntent(heard)) {
+              isSilent = true;
+              stopRequested = true;
+              heardTranscript = heard;
+            } else {
+              heardTranscript = heard;
+              send({ transcript: heard });
+              if (rest && !isSilentMarkerText(rest)) {
+                emitDelta(rest);
+              }
+            }
+          };
 
           while (true) {
             const { done, value } = await reader.read();
@@ -705,68 +786,78 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
                 if (!delta) continue;
                 if (!headerParsed) {
                   headerBuf += delta;
-                  if (isSilentMarkerText(headerBuf.trim())) {
+                  const trimmedLeft = headerBuf.trimStart();
+                  if (!couldBeSilentOrHeaderPrefix(headerBuf) && trimmedLeft.length >= 16) {
+                    headerParsed = true;
+                    emitDelta(headerBuf);
+                    headerBuf = '';
+                  } else if (trimmedLeft && isSilentMarkerText(trimmedLeft)) {
                     isSilent = true;
                     headerParsed = true;
+                    headerBuf = '';
                     break;
-                  }
-                  if (headerBuf.includes('\n')) {
+                  } else if (headerBuf.includes('\n')) {
                     const nl = headerBuf.indexOf('\n');
                     const first = headerBuf.slice(0, nl).trim();
                     const rest = headerBuf.slice(nl + 1).replace(/^\s+/, '');
-                    const m = first.match(/^\[HEARD:\s*(.+?)\]$/i);
-                    if (isSilentMarkerText(first)) {
+                    if (first && isSilentMarkerText(first)) {
                       isSilent = true;
-                    } else if (m?.[1]) {
-                      const heard = m[1].trim();
-                      const heardNorm = heard
-                        .toLowerCase()
-                        .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-                        .replace(/\s+/g, ' ')
-                        .trim();
-                      const isRepeatedHistory =
-                        ctx.hasInlineAudio &&
-                        !ctx.message.trim() &&
-                        heardNorm.length >= 10 &&
-                        ctx.recentUserNorms.includes(heardNorm);
-                      if (
-                        isSilentMarkerText(heard) ||
-                        (ctx.hasInlineAudio && !ctx.message.trim() && isPhantomAudioHallucination(heard)) ||
-                        isRepeatedHistory
-                      ) {
-                        isSilent = true;
-                      } else if (isStopVoiceIntent(heard)) {
-                        isSilent = true;
-                        stopRequested = true;
-                        heardTranscript = heard;
+                    } else if (first) {
+                      const m = first.match(/^\[HEARD:\s*(.+?)\](?:\s*([\s\S]*))?$/i);
+                      if (m?.[1]) {
+                        const inlineRest = [m[2] || '', rest].filter(Boolean).join(' ').trim();
+                        handleHeardCandidate(m[1].trim(), inlineRest);
                       } else {
-                        heardTranscript = heard;
-                        send({ transcript: heard });
-                        if (rest) {
-                          if (ttftMs === null) ttftMs = Date.now() - startedAt;
-                          fullText += rest;
-                          send({ delta: rest });
-                        }
+                        emitDelta(headerBuf);
                       }
                     } else {
-                      if (ttftMs === null) ttftMs = Date.now() - startedAt;
-                      fullText += headerBuf;
-                      send({ delta: headerBuf });
+                      // Leading blank line before real text — keep buffering until we see content
+                      headerBuf = rest;
+                      continue;
                     }
                     headerParsed = true;
                     headerBuf = '';
+                  } else if (headerBuf.length > 260) {
+                    headerParsed = true;
+                    if (isSilentMarkerText(headerBuf)) {
+                      isSilent = true;
+                    } else {
+                      emitDelta(headerBuf);
+                    }
+                    headerBuf = '';
                   }
                 } else {
-                  if (ttftMs === null) ttftMs = Date.now() - startedAt;
-                  fullText += delta;
-                  send({ delta });
+                  if (isSilentMarkerText(delta)) continue;
+                  emitDelta(delta);
                 }
               }
               if (isSilent) break;
             }
             if (isSilent) break;
           }
-          break;
+
+          // Flush any trailing buffered text (e.g. single-line "[HEARD: ...] reply" with no newline)
+          if (!isSilent && !headerParsed && headerBuf.length > 0) {
+            const trimmedHeader = headerBuf.trim();
+            if (trimmedHeader) {
+              if (isSilentMarkerText(trimmedHeader)) {
+                isSilent = true;
+              } else {
+                const m = trimmedHeader.match(/^\[HEARD:\s*(.+?)\](?:\s*([\s\S]*))?$/i);
+                if (m?.[1]) {
+                  handleHeardCandidate(m[1].trim(), (m[2] || '').trimStart());
+                } else {
+                  emitDelta(headerBuf);
+                }
+              }
+            }
+            headerBuf = '';
+            headerParsed = true;
+          }
+
+          if (isSilent || stopRequested || fullText.trim() || actions.length > 0) {
+            break;
+          }
         }
 
         if (stopRequested) {
@@ -800,7 +891,9 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
   return new Response(stream, {
     headers: {
       'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
       'Access-Control-Allow-Origin': '*',
     },
   });
@@ -922,7 +1015,13 @@ async function handleTtsStream(request: Request, env: CfEnv): Promise<Response> 
   });
 
   return new Response(stream, {
-    headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' },
+    headers: {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      'Access-Control-Allow-Origin': '*',
+    },
   });
 }
 
@@ -977,7 +1076,7 @@ async function handleTranscribe(request: Request, env: CfEnv): Promise<Response>
       contents: [
         {
           parts: [
-            { inlineData: { mimeType: body.mimeType || 'audio/webm', data: body.audioBase64 } },
+            { inlineData: { mimeType: (body.mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm', data: body.audioBase64 } },
             { text: 'Transcribe verbatim in the spoken language (Hinglish in Roman script, Hindi, or English). Return only the words.' },
           ],
         },
