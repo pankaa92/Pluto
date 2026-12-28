@@ -1066,9 +1066,11 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
   const audioChunksRef = useRef<Blob[]>([]);
   const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const vadNodesRef = useRef<AudioNode[]>([]);
   const rafRef = useRef<number>(0);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   const playAudioCtxRef = useRef<AudioContext | null>(null);
+  const activePlaySourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const ttsAbortRef = useRef<AbortController | null>(null);
   const chatAbortRef = useRef<AbortController | null>(null);
   const ttsCooldownUntilRef = useRef<number>(0);
@@ -1239,11 +1241,92 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     };
     window.addEventListener('pluto:toggle-voice', onExternalToggleVoice);
     window.addEventListener('pluto:quick-command', onExternalQuickCommand);
+
+    // Unlock persistent playback & VAD AudioContexts on the first user gesture so mobile
+    // iOS Safari & Android Chrome allow hands-free Turn 2+ TTS playback and mic metering.
+    const unlockAudioContexts = () => {
+      try {
+        if (!playAudioCtxRef.current || playAudioCtxRef.current.state === 'closed') {
+          playAudioCtxRef.current = new AudioContext({ sampleRate: 24000 });
+        }
+        const pCtx = playAudioCtxRef.current;
+        if (pCtx.state === 'suspended') {
+          void pCtx.resume().catch(() => {});
+        }
+        // Emit a 1-sample silent buffer on iOS Safari to fully activate the audio hardware route
+        const buf = pCtx.createBuffer(1, 1, pCtx.sampleRate);
+        const src = pCtx.createBufferSource();
+        src.buffer = buf;
+        src.connect(pCtx.destination);
+        src.start(0);
+      } catch {
+        // ignore if blocked
+      }
+      try {
+        if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+          audioCtxRef.current = new AudioContext();
+        }
+        if (audioCtxRef.current.state === 'suspended') {
+          void audioCtxRef.current.resume().catch(() => {});
+        }
+      } catch {
+        // ignore if blocked
+      }
+    };
+    window.addEventListener('pointerdown', unlockAudioContexts, { once: true, passive: true });
+    window.addEventListener('touchstart', unlockAudioContexts, { once: true, passive: true });
+    window.addEventListener('keydown', unlockAudioContexts, { once: true, passive: true });
+
     return () => {
       window.removeEventListener('pluto:toggle-voice', onExternalToggleVoice);
       window.removeEventListener('pluto:quick-command', onExternalQuickCommand);
+      window.removeEventListener('pointerdown', unlockAudioContexts);
+      window.removeEventListener('touchstart', unlockAudioContexts);
+      window.removeEventListener('keydown', unlockAudioContexts);
     };
   }, []);
+
+  const stopScheduledPlaySources = () => {
+    activePlaySourcesRef.current.forEach((src) => {
+      try {
+        src.onended = null;
+        src.stop();
+        src.disconnect();
+      } catch {
+        // ignore
+      }
+    });
+    activePlaySourcesRef.current.clear();
+  };
+
+  const trackPlaySource = (src: AudioBufferSourceNode) => {
+    activePlaySourcesRef.current.add(src);
+    src.addEventListener('ended', () => {
+      activePlaySourcesRef.current.delete(src);
+    });
+  };
+
+  const getOrCreatePlayAudioCtx = async (): Promise<AudioContext> => {
+    if (!playAudioCtxRef.current || playAudioCtxRef.current.state === 'closed') {
+      playAudioCtxRef.current = new AudioContext({ sampleRate: 24000 });
+    }
+    const ctx = playAudioCtxRef.current;
+    if (ctx.state === 'suspended') {
+      await resumeAudioCtxSafe(ctx, 550);
+    }
+    return ctx;
+  };
+
+  const disconnectVadNodes = () => {
+    for (const node of vadNodesRef.current) {
+      try {
+        node.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    vadNodesRef.current = [];
+  };
 
   const releaseWarmMicStream = () => {
     if (warmMicStreamRef.current) {
@@ -1319,10 +1402,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       ttsAbortRef.current.abort();
       ttsAbortRef.current = null;
     }
-    if (playAudioCtxRef.current) {
-      playAudioCtxRef.current.close().catch(() => {});
-      playAudioCtxRef.current = null;
-    }
+    stopScheduledPlaySources();
     if (activeAudioRef.current) {
       activeAudioRef.current.pause();
       activeAudioRef.current = null;
@@ -1726,7 +1806,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           if (!userStoppedCaptureRef.current && !isSubmittingRef.current) {
             void startVoiceCaptureRef.current();
           }
-        }, mobile ? 380 : 220);
+        }, mobile ? 580 : 220);
       } else {
         setCoreState('idle');
       }
@@ -1812,11 +1892,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         recordQuotaUsage({ ttsCallsSaved: 1, cacheHits: 1 });
       }
 
-      playCtx = new AudioContext({ sampleRate: 24000 });
-      playAudioCtxRef.current = playCtx;
-      if (playCtx.state === 'suspended') {
-        await resumeAudioCtxSafe(playCtx, 550);
-      }
+      playCtx = await getOrCreatePlayAudioCtx();
       if ((playCtx.state as AudioContextState) !== 'running') {
         throw new Error('AudioContext suspended by browser autoplay policy');
       }
@@ -1866,6 +1942,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         source.playbackRate.value = voiceRate;
         source.connect(playCtx.destination);
         const startAt = Math.max(playCtx.currentTime + 0.015, nextTime);
+        trackPlaySource(source);
         source.start(startAt);
         nextTime = startAt + audioBuffer.duration / voiceRate;
         lastSource = source;
@@ -1960,10 +2037,6 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           finalizeTimer = null;
         }
         if (pulseTimer) clearInterval(pulseTimer);
-        if (playCtx && playAudioCtxRef.current === playCtx) {
-          playCtx.close().catch(() => {});
-          playAudioCtxRef.current = null;
-        }
         finishSpeaking();
       };
 
@@ -1981,10 +2054,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     } catch {
       clearTimeout(ttsTimeout);
       if (pulseTimer) clearInterval(pulseTimer);
-      if (playCtx && playAudioCtxRef.current === playCtx) {
-        playCtx.close().catch(() => {});
-        playAudioCtxRef.current = null;
-      }
+      stopScheduledPlaySources();
       const cancelledExternally = controller.signal.aborted && ttsAbortRef.current !== controller;
       if (cancelledExternally) return;
       if (allowFallback && speakWithBrowserFallback(cleanText, finishSpeaking)) {
@@ -2106,11 +2176,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         clearInterval(sharedPulseTimer);
         sharedPulseTimer = null;
       }
-      if (sharedCtx) {
-        sharedCtx.close().catch(() => {});
-        if (playAudioCtxRef.current === sharedCtx) playAudioCtxRef.current = null;
-        sharedCtx = null;
-      }
+      stopScheduledPlaySources();
+      sharedCtx = null;
       workerDoneResolve?.();
     };
 
@@ -2141,14 +2208,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
 
       const ensureSharedAudioCtx = async () => {
         if (!sharedCtx || sharedCtx.state === 'closed') {
-          sharedCtx = new AudioContext({ sampleRate: 24000 });
-          playAudioCtxRef.current = sharedCtx;
-          if (sharedCtx.state === 'suspended') {
-            await resumeAudioCtxSafe(sharedCtx, 550);
-          }
+          sharedCtx = await getOrCreatePlayAudioCtx();
           if ((sharedCtx.state as AudioContextState) !== 'running') {
-            sharedCtx.close().catch(() => {});
-            if (playAudioCtxRef.current === sharedCtx) playAudioCtxRef.current = null;
             sharedCtx = null;
             throw new Error('AudioContext suspended');
           }
@@ -2191,6 +2252,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           source.playbackRate.value = voiceRate;
           source.connect(sharedCtx.destination);
           const startAt = Math.max(sharedCtx.currentTime + 0.015, sharedNextTime);
+          trackPlaySource(source);
           source.start(startAt);
           sharedNextTime = startAt + audioBuffer.duration / voiceRate;
           sharedLastSource = source;
@@ -2490,12 +2552,9 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               try {
                 const voiceRate = Math.min(1.5, Math.max(0.75, settings.voiceRate || 1.05));
                 if (!sharedCtx || sharedCtx.state === 'closed') {
-                  sharedCtx = new AudioContext({ sampleRate: 24000 });
-                  playAudioCtxRef.current = sharedCtx;
-                  if (sharedCtx.state === 'suspended') {
-                    await resumeAudioCtxSafe(sharedCtx, 550);
-                  }
+                  sharedCtx = await getOrCreatePlayAudioCtx();
                   if ((sharedCtx.state as AudioContextState) !== 'running') {
+                    sharedCtx = null;
                     throw new Error('AudioContext suspended');
                   }
                   sharedNextTime = sharedCtx.currentTime + 0.015;
@@ -2530,6 +2589,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                     src.playbackRate.value = voiceRate;
                     src.connect(sharedCtx.destination);
                     const startAt = Math.max(sharedCtx.currentTime + 0.01, sharedNextTime);
+                    trackPlaySource(src);
                     src.start(startAt);
                     sharedNextTime = startAt + buf.duration / voiceRate;
                     sharedLastSource = src;
@@ -2592,11 +2652,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           clearInterval(sharedPulseTimer);
           sharedPulseTimer = null;
         }
-        if (sharedCtx) {
-          sharedCtx.close().catch(() => {});
-          if (playAudioCtxRef.current === sharedCtx) playAudioCtxRef.current = null;
-          sharedCtx = null;
-        }
+        sharedCtx = null;
         workerRunning = false;
         workerDoneResolve?.();
       }
@@ -2839,7 +2895,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                 ) {
                   void startVoiceCaptureRef.current();
                 }
-              }, mobile ? 380 : 220);
+              }, mobile ? 580 : 220);
             } else {
               setSpokenStatus('Done speaking.');
               setCoreState('idle');
@@ -2861,7 +2917,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               ) {
                 void startVoiceCaptureRef.current();
               }
-            }, mobile ? 380 : 220);
+            }, mobile ? 580 : 220);
           } else {
             setCoreState('idle');
           }
@@ -2888,7 +2944,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             ) {
               void startVoiceCaptureRef.current();
             }
-          }, isMobileBrowser() ? 380 : 140);
+          }, isMobileBrowser() ? 580 : 140);
         } else {
           setCoreState('idle');
         }
@@ -3084,10 +3140,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       warmMicStreamRef.current.getTracks().forEach((t) => t.stop());
       warmMicStreamRef.current = null;
     }
-    if (audioCtxRef.current) {
-      audioCtxRef.current.close().catch(() => {});
-      audioCtxRef.current = null;
-    }
+    // Disconnect VAD graph nodes to release mic cleanly while keeping the unlocked AudioContext alive for Turn 2+
+    disconnectVadNodes();
     setAudioLevel(0.1);
   };
 
@@ -3102,7 +3156,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     const rec = mediaRecorderRef.current;
     if (rec && rec.state === 'recording') {
       try {
-        if (typeof rec.requestData === 'function') {
+        // Avoid requestData() immediately before stop() on mobile — it can corrupt MP4/WebM tails or stall onstop
+        if (!isMobileBrowser() && typeof rec.requestData === 'function') {
           try {
             rec.requestData();
           } catch {
@@ -3220,7 +3275,25 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
-      const track = stream.getAudioTracks()[0];
+      let track = stream.getAudioTracks()[0];
+      // On mobile Android/iOS, opening getUserMedia right after TTS can briefly return a muted track
+      // while the audio HAL switches routes — wait briefly and retry once if muted.
+      if (isMobileDevice && track && track.muted) {
+        await new Promise((r) => setTimeout(r, 320));
+        if (captureSeqRef.current !== myCaptureSeq) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        if (track.muted) {
+          stream.getTracks().forEach((t) => t.stop());
+          stream = await getOrOpenMicStream();
+          if (captureSeqRef.current !== myCaptureSeq) {
+            stream.getTracks().forEach((t) => t.stop());
+            return;
+          }
+          track = stream.getAudioTracks()[0];
+        }
+      }
       if (track && (track.muted || track.readyState !== 'live')) {
         recordDiagnostic({
           category: 'voice',
@@ -3338,13 +3411,11 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         }
       }
 
-      const mimeCandidates = [
-        'audio/webm;codecs=opus',
-        'audio/webm',
-        'audio/mp4',
-        'audio/aac',
-        'audio/ogg;codecs=opus',
-      ];
+      const isIosDevice =
+        typeof navigator !== 'undefined' && /iPhone|iPad|iPod/i.test(navigator.userAgent || '');
+      const mimeCandidates = isIosDevice
+        ? ['audio/mp4', 'audio/aac', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus']
+        : ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/aac', 'audio/ogg;codecs=opus'];
       let chosenMimeType = '';
       if (typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function') {
         chosenMimeType = mimeCandidates.find((m) => {
@@ -3635,7 +3706,12 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         }
       };
 
-      recorder.start(140);
+      // On mobile (especially iOS audio/mp4), omit timeslice so MediaRecorder writes one valid container
+      if (isMobileDevice) {
+        recorder.start();
+      } else {
+        recorder.start(140);
+      }
 
       // Hard safety watchdog guarantees recording can never wedge forever even if rAF is throttled in an iframe
       if (maxCaptureTimerRef.current) clearTimeout(maxCaptureTimerRef.current);
@@ -3652,18 +3728,19 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         }
       }, 20000);
 
-      // Dual-band speech-vs-click acoustic VAD with 120Hz high-pass filter & ambient noise calibration
-      const audioCtx = new AudioContext();
+      // Dual-band speech-vs-click acoustic VAD reusing the persistent unlocked AudioContext
+      if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+        audioCtxRef.current = new AudioContext();
+      }
+      const audioCtx = audioCtxRef.current;
       let isAudioCtxRunning = audioCtx.state === 'running';
       if (!isAudioCtxRunning && audioCtx.state === 'suspended') {
         isAudioCtxRunning = await resumeAudioCtxSafe(audioCtx, 450);
       }
       if (captureSeqRef.current !== myCaptureSeq || recorder.state !== 'recording') {
-        audioCtx.close().catch(() => {});
         return;
       }
       vadSuspended = !isAudioCtxRunning;
-      audioCtxRef.current = audioCtx;
       if (vadSuspended) {
         recordDiagnostic({
           category: 'voice',
@@ -3678,7 +3755,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           if (mediaRecorderRef.current === recorder && recorder.state === 'recording') {
             stopVoiceCapture();
           }
-        }, 6000);
+        }, isMobileDevice ? 7500 : 6000);
         return;
       }
       // Backup timer in case requestAnimationFrame is throttled while browser/iframe is unfocused
@@ -3693,6 +3770,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           stopVoiceCapture();
         }
       }, 11500);
+      disconnectVadNodes();
       const source = audioCtx.createMediaStreamSource(stream);
       const highpass = audioCtx.createBiquadFilter();
       highpass.type = 'highpass';
@@ -3701,6 +3779,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       analyser.fftSize = 256;
       source.connect(highpass);
       highpass.connect(analyser);
+      vadNodesRef.current = [source, highpass, analyser];
       const buffer = new Uint8Array(analyser.frequencyBinCount);
       const timeDomainBuf = new Float32Array(analyser.fftSize);
 
@@ -4605,6 +4684,16 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       stopBargeInListener();
       releaseWarmMicStream();
       stopLiveStreamVoice();
+      stopScheduledPlaySources();
+      disconnectVadNodes();
+      if (playAudioCtxRef.current) {
+        playAudioCtxRef.current.close().catch(() => {});
+        playAudioCtxRef.current = null;
+      }
+      if (audioCtxRef.current) {
+        audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
