@@ -504,6 +504,7 @@ interface TurnSignals {
   isFollowUpOrIncomplete: boolean;
   wantsTechnicalDetail: boolean;
   wantsDeepReasoning: boolean;
+  wantsTeachingMode: boolean;
   needsLiveWebInfo: boolean;
   wantsDailySummary: boolean;
   explicitRememberRequest: boolean;
@@ -613,17 +614,22 @@ function detectTurnSignals(
     );
 
   const wantsTechnicalDetail =
-    /\b(code|bug|debug|error|stack|api|database|firestore|react|typescript|python|architecture|algorithm|implement|optimize|refactor|query|server|deploy|detail|step by step|how does .* work)\b/i.test(
+    /```|`[^`]+`|\b(code|coding|program|programming|script|bug|debug|error|exception|stack\s*trace|api|sdk|database|db|sql|nosql|postgres|mysql|sqlite|mongo|mongodb|redis|kafka|firestore|supabase|firebase|react|nextjs|next\.js|vue|angular|svelte|typescript|javascript|python|java|c\+\+|cpp|c#|csharp|rust|golang|kotlin|swift|flutter|dart|node|nodejs|express|django|flask|fastapi|spring|html|css|tailwind|graphql|rest\s*api|grpc|websocket|sse|json|yaml|regex|docker|kubernetes|k8s|aws|gcp|azure|cloudflare|workers?|ci\/cd|devops|git|github|linux|bash|shell|nginx|dns|http|https|tcp|udp|tls|ssl|cors|oauth|jwt|auth|encryption|cybersecurity|security|xss|csrf|ssrf|sql\s*injection|architecture|system\s*design|microservice|monolith|load\s*balanc|cdn|cache|caching|index|indexing|sharding|replication|algorithm|dsa|data\s*structure|big\s*o|complexity|recursion|dynamic\s*programming|binary\s*tree|linked\s*list|graph|hash\s*map|async|await|promise|closure|hoisting|event\s*loop|thread|concurrency|parallelism|mutex|deadlock|race\s*condition|memory\s*leak|garbage\s*collect|compiler|runtime|v8|jvm|implement|optimize|refactor|query|server|backend|frontend|fullstack|deploy|deployment|llm|rag|embedding|transformer|neural|machine\s*learning|deep\s*learning|vector\s*db|prompt\s*engineering|fine[- ]?tun|syntax|code\s+dikhao|samjhao|kaise\s+kaam\s+karta|how\s+does\s+.+\s+work)\b/i.test(
       lower
     );
 
   const wantsDeepReasoning =
-    /\b(compare|trade-?off|pros and cons|architecture|system design|debug|root cause|optimize|strategy|plan out|analyze|calculate|math|derive|why is .* failing|best approach|should i choose)\b/i.test(
+    /\b(compare|trade-?offs?|pros\s+and\s+cons|architecture|system\s*design|debug|root\s*cause|optimize|strategy|plan\s+out|analyze|analyse|calculate|math|derive|proof|why\s+is\s+.+\s+failing|best\s+approach|should\s+i\s+choose|difference\s+between|\bvs\.?\b|versus|big\s*o|time\s+complexity|space\s+complexity|scale|scaling|distributed|consensus|cap\s+theorem|race\s*condition|memory\s*leak|deadlock|bottleneck|production|best\s+practice|code\s+review|review\s+this|security\s+audit|deep\s*dive|from\s+scratch|first\s+principles|under\s+the\s+hood|internals|interview)\b/i.test(
+      lower
+    );
+
+  const wantsTeachingMode =
+    /\b(teach|learn|explain|tutorial|lesson|quiz|test\s+me|practice|exercise|challenge|flashcard|interview\s+prep|roadmap|syllabus|curriculum|study\s+plan|from\s+scratch|like\s+i'?m|eli5|beginner|intermediate|advanced|analogy|mental\s+model|step\s+by\s+step|walk\s+me\s+through|guide\s+me|how\s+to\s+understand|concept|difference\s+between|what\s+is\s+(?:a|an|the)\s+\w+|how\s+does\s+.+\s+work|samjhao|samjhaiye|sikhao|sikhaiye|padhao|padhaiye|batao\s+kaise|kaise\s+hota\s+hai|kaise\s+kaam\s+karta|kya\s+hota\s+hai)\b/i.test(
       lower
     );
 
   const needsLiveWebInfo =
-    /\b(latest|current|today|today's|abhi ka|abhi ki|live score|weather|mausam|news|khabar|price|stock|crypto|bitcoin|release date|new version|who won|2025|2026|search\s+(?:online|google|for|on|about|the\s+web|website|site)|look\s*up|find\s+(?:me\s+)?(?:a\s+)?(?:website|site|link|info))\b/i.test(
+    /\b(latest|current|today|today's|abhi ka|abhi ki|live score|weather|mausam|news|khabar|price|stock|crypto|bitcoin|release date|new version|latest version|deprecated|changelog|migration guide|release notes|official docs|documentation|who won|2025|2026|search\s+(?:online|google|for|on|about|the\s+web|website|site)|look\s*up|find\s+(?:me\s+)?(?:a\s+)?(?:website|site|link|info))\b/i.test(
       lower
     );
 
@@ -694,6 +700,7 @@ function detectTurnSignals(
     isFollowUpOrIncomplete,
     wantsTechnicalDetail,
     wantsDeepReasoning,
+    wantsTeachingMode,
     needsLiveWebInfo,
     wantsDailySummary,
     explicitRememberRequest,
@@ -1601,24 +1608,36 @@ function buildJarvisContext(body: Record<string, unknown>) {
   // Tier 3 (gemini-4-hydrogen): deep multi-step architecture/debugging, URL reading, or explicit HIGH reasoning
   const configuredModel = String(settings.onlineModel || 'smart-auto');
   const userLevelHint = typeof settings.thinkingLevel === 'string' ? settings.thinkingLevel : undefined;
+  const wantsDeepTutor =
+    (signals.wantsTeachingMode || signals.wantsTechnicalDetail) &&
+    /\b(deep\s*dive|advanced|architecture|system\s*design|from\s+scratch|first\s+principles|under\s+the\s+hood|internals|roadmap|interview|production|algorithm|complexity|debug|root\s*cause)\b/i.test(
+      message
+    );
   const needsFullHydrogen =
     userLevelHint === 'HIGH' ||
     useUrlContext ||
     (Boolean(imageBase64) && signals.wantsTechnicalDetail) ||
-    (signals.wantsDeepReasoning && signals.wantsTechnicalDetail && message.length >= 160);
+    (signals.wantsDeepReasoning && signals.wantsTechnicalDetail) ||
+    wantsDeepTutor;
   const needsBalancedFlash =
     Boolean(imageBase64) ||
     useGrounding ||
     signals.wantsDeepReasoning ||
-    (signals.wantsTechnicalDetail && (pressureRatio < 0.85 || message.length >= 90)) ||
-    message.length >= 240;
+    signals.wantsTechnicalDetail ||
+    signals.wantsTeachingMode ||
+    message.length >= 220;
 
   let model: 'gemini-4-hydrogen' | 'gemini-3.5-flash' | 'gemini-3.5-flash-lite';
   if (configuredModel === 'gemini-3.5-flash-lite' && !imageBase64 && !useUrlContext) {
     model = 'gemini-3.5-flash-lite';
   } else if (configuredModel === 'gemini-4-hydrogen' && !quotaSaverEnabled) {
     model =
-      isVoiceTurn && !signals.wantsDeepReasoning && !signals.wantsTechnicalDetail && !imageBase64 && !useUrlContext
+      isVoiceTurn &&
+      !signals.wantsDeepReasoning &&
+      !signals.wantsTechnicalDetail &&
+      !signals.wantsTeachingMode &&
+      !imageBase64 &&
+      !useUrlContext
         ? 'gemini-3.5-flash-lite'
         : 'gemini-4-hydrogen';
   } else {
@@ -1718,11 +1737,24 @@ function buildJarvisContext(body: Record<string, unknown>) {
       : 'Proactive instinct ON: suggest smart next steps when genuinely useful.'
     : 'Proactive OFF: answer cleanly without unsolicited reminders.';
 
-  const detailRule = signals.wantsTechnicalDetail
-    ? 'Technical or deep request: provide expert, accurate, clear depth or clean code while opening like a sharp friend. Always finish every thought and sentence completely.'
-    : signals.isVoiceTurn
-    ? 'VOICE turn: speak in ONE cohesive, smooth flow of complete conversational sentences (1-3 crisp sentences for quick replies, or a few clear flowing sentences when explaining). NEVER stop mid-sentence, add awkward lead-in filler, or use Markdown headings/bullets.'
-    : 'Keep everyday chat natural and punchy (1-3 complete sentences), and expand clearly when explaining. Always finish sentences cleanly and avoid stiff lists.';
+  const detailRule =
+    signals.wantsTechnicalDetail || signals.wantsTeachingMode
+      ? signals.isVoiceTurn
+        ? 'VOICE TEACHING/TECH turn: act like a master principal engineer & mentor speaking aloud. Start with the clearest one-line intuition, use one concrete everyday analogy, then explain key mechanics in smooth conversational sentences. NEVER read raw punctuation, brackets, or code syntax aloud; if code helps, keep a clean fenced code block in chat and mention briefly that the snippet is on screen.'
+        : 'Technical / teaching request: respond like a principal software engineer and world-class tutor. Be accurate, structured, idiomatic, and finish every code block and explanation completely.'
+      : signals.isVoiceTurn
+      ? 'VOICE turn: speak in ONE cohesive, smooth flow of complete conversational sentences (1-3 crisp sentences for quick replies, or a few clear flowing sentences when explaining). NEVER stop mid-sentence, add awkward lead-in filler, or use Markdown headings/bullets.'
+      : 'Keep everyday chat natural and punchy (1-3 complete sentences), and expand clearly when explaining. Always finish sentences cleanly and avoid stiff lists.';
+
+  const engineeringTutorBlock =
+    signals.wantsTechnicalDetail || signals.wantsTeachingMode || signals.wantsDeepReasoning
+      ? `\nADVANCED CODING, TECH & TEACHING MASTERY:
+- Adapt depth to the user's apparent level (beginner → simple analogy + minimal example; intermediate → real patterns + pitfalls; advanced → internals, architecture, Big-O time/space complexity, concurrency, security, and production trade-offs).
+- When teaching a concept: (1) crisp 1-line core intuition, (2) memorable real-world mental model/analogy, (3) clean runnable fenced code example with explicit language tag (\`\`\`ts, \`\`\`py, etc.) when applicable, (4) explain *why* the critical lines work and common gotchas/bugs, (5) mention real-world trade-offs or when NOT to use it, and (6) end with one optional next step (a tiny hands-on challenge, quick 1-question check, or deeper layer).
+- When debugging or reviewing code: pinpoint the root cause first, show the minimal corrected code, explain *why* the bug happened, and note how to prevent it (edge cases, types, tests, security).
+- Engineering rigor: prefer modern idiomatic APIs, handle edge cases (null/empty, errors, async races, XSS/injection), never invent library methods or fake benchmark numbers, and say plainly if a behavior depends on a specific version.
+- When asked for a quiz/roadmap/interview prep: structure progressive levels (fundamentals → practical build → production/system design), give one focused question at a time if quizzing interactively, and give sharp corrective feedback.\n`
+      : '';
 
   const followUpRule = (() => {
     const topicAnchor =
@@ -1779,7 +1811,7 @@ function buildJarvisContext(body: Record<string, unknown>) {
       ? `a brilliant, warm, trusted personal AI companion (Account owner: ${operatorName}; CURRENTLY speaking with an UNCONFIRMED caller — DO NOT assume they are ${operatorName}!)`
       : `${operatorName}'s brilliant, warm, trusted close friend and expert personal AI companion`
   } ("Always Ready. Always Intelligent.")—deeply skilled across software engineering, debugging, productivity, system/browser automation, daily life planning, and smart home control.
-${speakerBlock}${standingRulesBlock}
+${speakerBlock}${standingRulesBlock}${engineeringTutorBlock}
 VOICE & PERSONALITY:
 - Talk like a genuinely sharp, calm, capable close friend—never a formal bot. Never use "Certainly!", "Sure!", "I'd be happy to help!", "Feel free to ask!", or "As an AI...".
 - ${
@@ -1850,8 +1882,10 @@ ${contextLines}`;
     enrollmentStage
   );
   const userLevel = typeof settings.thinkingLevel === 'string' ? settings.thinkingLevel : undefined;
+  const wantsDeepNow =
+    signals.wantsDeepReasoning || (signals.wantsTechnicalDetail && signals.wantsTeachingMode);
   const effectiveThinkingLevel =
-    model === 'gemini-4-hydrogen' && (!userLevel || userLevel === 'LOW') && signals.wantsDeepReasoning
+    model === 'gemini-4-hydrogen' && (!userLevel || userLevel === 'LOW') && wantsDeepNow
       ? ThinkingLevel.MEDIUM
       : mapThinkingLevel(userLevel, model);
 
@@ -1900,7 +1934,7 @@ ${contextLines}`;
     message,
     model,
     userLevel,
-    wantsDeepReasoning: signals.wantsDeepReasoning,
+    wantsDeepReasoning: wantsDeepNow,
     hasInlineAudio,
     hasImage: Boolean(imageBase64),
     settings,

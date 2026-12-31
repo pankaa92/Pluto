@@ -54,6 +54,7 @@ import {
 } from '../lib/voiceIdentity';
 import { extractBrowserLaunchLink, isStopVoiceIntent } from '../lib/commandPolicy';
 import { isWakeOnlyUtterance, matchWakePhrase } from '../lib/wakeWord';
+import { RichMessageContent } from './RichMessageContent';
 import {
   isDiagnosticQuestion,
   recordDiagnostic,
@@ -159,10 +160,10 @@ interface ActiveTimer {
 }
 
 const STARTER_PROMPTS = [
+  'Teach me async/await & event loop with examples',
   'Open YouTube and search relaxing lo-fi beats',
   'Plan my top priorities for today',
   'Start a 25 minute focus timer',
-  'Dim the workshop lights to 40%',
 ];
 
 function getGreeting(): string {
@@ -6136,7 +6137,11 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                         )}
                       </div>
 
-                      <div className="whitespace-pre-wrap break-words">{msg.content}</div>
+                      {isUser ? (
+                        <div className="whitespace-pre-wrap break-words">{msg.content}</div>
+                      ) : (
+                        <RichMessageContent content={msg.content} />
+                      )}
 
                       {/* Multi-step Tool Executions */}
                       {msg.actions && msg.actions.length > 0 && (
@@ -6196,7 +6201,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                     <div className="flex items-center justify-between gap-4 mb-1">
                       <span className="text-[11px] font-medium text-[#00D9FF]">PLUTO</span>
                     </div>
-                    <div className="whitespace-pre-wrap break-words">{streamingReply}</div>
+                    <RichMessageContent content={streamingReply} isStreaming />
                   </div>
                 </div>
               )}
@@ -6216,6 +6221,9 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             {/* Quick Productivity Actions */}
             <div className="flex items-center gap-2 overflow-x-auto pb-0.5 no-scrollbar">
               {[
+                { label: 'Teach Me', cmd: 'Teach me a core coding or tech concept step by step — ask what topic I want to learn and my level' },
+                { label: 'Debug Code', cmd: 'Help me debug or review code — tell me to paste my code or error message' },
+                { label: 'Quiz Me', cmd: 'Start an interactive coding & technology quiz with one question at a time' },
                 { label: 'Daily Briefing', cmd: 'Aaj ka daily briefing aur pending tasks bataiye' },
                 { label: 'Focus Mode', cmd: 'Switch smart home to focus mode' },
                 { label: '25m Pomodoro', cmd: 'Start 25 min pomodoro timer' },

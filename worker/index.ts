@@ -46,6 +46,41 @@ const MODEL_CASCADE = [
   'gemini-3.1-flash-lite',
   'gemini-3.5-flash',
 ];
+function getWorkerModelCascade(
+  primary: 'gemini-4-hydrogen' | 'gemini-3.5-flash' | 'gemini-3.5-flash-lite'
+): string[] {
+  if (primary === 'gemini-4-hydrogen') {
+    return [
+      'gemini-4-hydrogen',
+      'gemini-3.5-flash',
+      'gemini-3.6-flash',
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+    ];
+  }
+  if (primary === 'gemini-3.5-flash') {
+    return [
+      'gemini-3.5-flash',
+      'gemini-3.6-flash',
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+      'gemini-4-hydrogen',
+    ];
+  }
+  return MODEL_CASCADE;
+}
+function getWorkerThinkingLevel(
+  model: string,
+  userLevel?: string,
+  wantsDeep = false
+): 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' {
+  if (model.includes('lite')) return 'MINIMAL';
+  if (userLevel === 'HIGH') return 'HIGH';
+  if (userLevel === 'MEDIUM') return 'MEDIUM';
+  if (!wantsDeep && (!userLevel || userLevel === 'LOW')) return 'MINIMAL';
+  if (model === 'gemini-4-hydrogen' && wantsDeep) return 'MEDIUM';
+  return 'LOW';
+}
 const TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 const LIVE_MODEL = 'models/gemini-4-live';
 
@@ -351,6 +386,58 @@ function buildPromptContext(body: Record<string, unknown>) {
   const bannedWords = extractForbiddenWordsFromRules(standingRules, message);
   const languagePolicy = buildLanguagePolicy(languageMode);
 
+  const lowerMsg = `${message} ${topicShifted ? '' : history.slice(-2).map((h) => h.content || '').join(' ')}`.toLowerCase();
+  const wantsTechnicalDetail =
+    /```|`[^`]+`|\b(code|coding|program|programming|script|bug|debug|error|exception|stack\s*trace|api|sdk|database|db|sql|nosql|postgres|mysql|sqlite|mongo|mongodb|redis|kafka|firestore|supabase|firebase|react|nextjs|next\.js|vue|angular|svelte|typescript|javascript|python|java|c\+\+|cpp|c#|csharp|rust|golang|kotlin|swift|flutter|dart|node|nodejs|express|django|flask|fastapi|spring|html|css|tailwind|graphql|rest\s*api|grpc|websocket|sse|json|yaml|regex|docker|kubernetes|k8s|aws|gcp|azure|cloudflare|workers?|ci\/cd|devops|git|github|linux|bash|shell|nginx|dns|http|https|tcp|udp|tls|ssl|cors|oauth|jwt|auth|encryption|cybersecurity|security|xss|csrf|ssrf|sql\s*injection|architecture|system\s*design|microservice|monolith|load\s*balanc|cdn|cache|caching|index|indexing|sharding|replication|algorithm|dsa|data\s*structure|big\s*o|complexity|recursion|dynamic\s*programming|binary\s*tree|linked\s*list|graph|hash\s*map|async|await|promise|closure|hoisting|event\s*loop|thread|concurrency|parallelism|mutex|deadlock|race\s*condition|memory\s*leak|garbage\s*collect|compiler|runtime|v8|jvm|implement|optimize|refactor|query|server|backend|frontend|fullstack|deploy|deployment|llm|rag|embedding|transformer|neural|machine\s*learning|deep\s*learning|vector\s*db|prompt\s*engineering|fine[- ]?tun|syntax|code\s+dikhao|samjhao|kaise\s+kaam\s+karta|how\s+does\s+.+\s+work)\b/i.test(
+      lowerMsg
+    );
+  const wantsDeepReasoning =
+    /\b(compare|trade-?offs?|pros\s+and\s+cons|architecture|system\s*design|debug|root\s*cause|optimize|strategy|plan\s+out|analyze|analyse|calculate|math|derive|proof|why\s+is\s+.+\s+failing|best\s+approach|should\s+i\s+choose|difference\s+between|\bvs\.?\b|versus|big\s*o|time\s+complexity|space\s+complexity|scale|scaling|distributed|consensus|cap\s+theorem|race\s+condition|memory\s*leak|deadlock|bottleneck|production|best\s+practice|code\s+review|review\s+this|security\s+audit|deep\s*dive|from\s+scratch|first\s+principles|under\s+the\s+hood|internals|interview)\b/i.test(
+      lowerMsg
+    );
+  const wantsTeachingMode =
+    /\b(teach|learn|explain|tutorial|lesson|quiz|test\s+me|practice|exercise|challenge|flashcard|interview\s+prep|roadmap|syllabus|curriculum|study\s+plan|from\s+scratch|like\s+i'?m|eli5|beginner|intermediate|advanced|analogy|mental\s+model|step\s+by\s+step|walk\s+me\s+through|guide\s+me|how\s+to\s+understand|concept|difference\s+between|what\s+is\s+(?:a|an|the)\s+\w+|how\s+does\s+.+\s+work|samjhao|samjhaiye|sikhao|sikhaiye|padhao|padhaiye|batao\s+kaise|kaise\s+hota\s+hai|kaise\s+kaam\s+karta|kya\s+hota\s+hai)\b/i.test(
+      lowerMsg
+    );
+  const needsLiveWebInfo =
+    /\b(latest|current|today|today's|abhi ka|abhi ki|live score|weather|mausam|news|khabar|price|stock|crypto|bitcoin|release date|new version|latest version|deprecated|changelog|migration guide|release notes|official docs|documentation|who won|2025|2026|search\s+(?:online|google|for|on|about|the\s+web|website|site)|look\s*up)\b/i.test(
+      message.toLowerCase()
+    );
+  const useGrounding =
+    (needsLiveWebInfo || (Boolean(settings.groundingEnabled) && /\b(search|google|latest|docs|version|news|weather|price)\b/i.test(message))) &&
+    !imageBase64 &&
+    !hasInlineAudio;
+
+  const configuredModel = String(settings.onlineModel || 'smart-auto');
+  const userLevel = typeof settings.thinkingLevel === 'string' ? settings.thinkingLevel : undefined;
+  const wantsDeepTutor =
+    (wantsTeachingMode || wantsTechnicalDetail) &&
+    /\b(deep\s*dive|advanced|architecture|system\s*design|from\s+scratch|first\s+principles|under\s+the\s+hood|internals|roadmap|interview|production|algorithm|complexity|debug|root\s*cause)\b/i.test(
+      message
+    );
+  const primaryModel: 'gemini-4-hydrogen' | 'gemini-3.5-flash' | 'gemini-3.5-flash-lite' =
+    configuredModel === 'gemini-3.5-flash-lite' && !imageBase64
+      ? 'gemini-3.5-flash-lite'
+      : configuredModel === 'gemini-4-hydrogen'
+      ? fromVoice && !wantsDeepReasoning && !wantsTechnicalDetail && !wantsTeachingMode && !imageBase64
+        ? 'gemini-3.5-flash-lite'
+        : 'gemini-4-hydrogen'
+      : userLevel === 'HIGH' ||
+        (Boolean(imageBase64) && wantsTechnicalDetail) ||
+        (wantsDeepReasoning && wantsTechnicalDetail) ||
+        wantsDeepTutor
+      ? 'gemini-4-hydrogen'
+      : Boolean(imageBase64) ||
+        useGrounding ||
+        wantsDeepReasoning ||
+        wantsTechnicalDetail ||
+        wantsTeachingMode ||
+        message.length >= 220
+      ? 'gemini-3.5-flash'
+      : 'gemini-3.5-flash-lite';
+  const wantsDeepNow = wantsDeepReasoning || (wantsTechnicalDetail && wantsTeachingMode);
+  const modelCascade = getWorkerModelCascade(primaryModel);
+
   const standingBlock =
     standingRules.length > 0
       ? `\nSTANDING USER PREFERENCES & RULES (MUST STRICTLY OBEY ON EVERY TURN):\n${standingRules
@@ -551,22 +638,43 @@ function buildPromptContext(body: Record<string, unknown>) {
       enrollmentStage === 'ask_name' ||
       Boolean(rawSpeaker?.isGuest));
 
-  const systemInstruction = `You are PLUTO, ${
+  const engineeringTutorBlock =
+    wantsTechnicalDetail || wantsTeachingMode || wantsDeepReasoning
+      ? `\nADVANCED CODING, TECH & TEACHING MASTERY:
+- Adapt depth to the user's apparent level (beginner → simple analogy + minimal example; intermediate → real patterns + pitfalls; advanced → internals, architecture, Big-O time/space complexity, concurrency, security, and production trade-offs).
+- When teaching a concept: (1) crisp 1-line core intuition, (2) memorable real-world mental model/analogy, (3) clean runnable fenced code example with explicit language tag (\`\`\`ts, \`\`\`py, etc.) when applicable, (4) explain *why* the critical lines work and common gotchas/bugs, (5) mention real-world trade-offs or when NOT to use it, and (6) end with one optional next step (a tiny hands-on challenge, quick 1-question check, or deeper layer).
+- When debugging or reviewing code: pinpoint the root cause first, show the minimal corrected code, explain *why* the bug happened, and note how to prevent it (edge cases, types, tests, security).
+- Engineering rigor: prefer modern idiomatic APIs, handle edge cases (null/empty, errors, async races, XSS/injection), never invent library methods or fake benchmark numbers, and say plainly if a behavior depends on a specific version.
+- When asked for a quiz/roadmap/interview prep: structure progressive levels (fundamentals → practical build → production/system design), give one focused question at a time if quizzing interactively, and give sharp corrective feedback.\n`
+      : '';
+
+  const styleLine =
+    wantsTechnicalDetail || wantsTeachingMode
+      ? fromVoice
+        ? 'VOICE TEACHING/TECH turn: act like a master principal engineer & mentor speaking aloud. Start with the clearest one-line intuition, use one concrete everyday analogy, then explain key mechanics in smooth conversational sentences. NEVER read raw punctuation, brackets, or code syntax aloud; if code helps, keep a clean fenced code block in chat and mention briefly that the snippet is on screen.'
+        : 'Technical / teaching request: respond like a principal software engineer and world-class tutor. Be accurate, structured, idiomatic, and finish every code block and explanation completely.'
+      : fromVoice
+      ? 'VOICE turn: speak in ONE cohesive, smooth flow of complete conversational sentences (1-3 crisp sentences for quick replies). Never stop mid-sentence or use markdown bullets.'
+      : 'Answer clearly, concisely, and naturally.';
+
+  const systemInstruction = `You are PLUTO (Personal Learning & Universal Technology Operator), ${
     isNonOwner
       ? `a sharp, warm, trusted personal AI companion (Account owner: ${operatorName}; CURRENTLY talking with ${nonOwnerName}, NOT ${operatorName})`
       : isIdentityUnconfirmed
       ? `a sharp, warm, trusted personal AI companion (Account owner: ${operatorName}; CURRENTLY talking with an UNCONFIRMED caller — NEVER call them ${operatorName})`
       : `${operatorName}'s sharp, warm, trusted close friend and expert personal AI companion`
   }.
-${speakerBlock}${standingBlock}
+${speakerBlock}${standingBlock}${engineeringTutorBlock}
 - Always address the person speaking by their own name (${isNonOwner ? nonOwnerName : operatorName})${isNonOwner ? ` — NEVER call them "${operatorName}"` : ''}. If someone introduces themselves inside audio or text with another name, greet them by that name.
-- ${fromVoice ? 'VOICE turn: speak in ONE cohesive, smooth flow of complete conversational sentences (1-3 crisp sentences for quick replies). Never stop mid-sentence or use markdown bullets.' : 'Answer clearly, concisely, and naturally.'}
+- ${styleLine}
 - ${topicRule}
 - ${languagePolicy}
 - Proactively learn & save meaningful personal details from everyday conversation (family/wife names, work/projects/goals, phone/email contacts, likes/dislikes/allergies/diet, routines, standing rules) via save_memory. Whenever the user asks you to stop/avoid/always do something (e.g. "don't use arre", "call me X"), immediately call save_memory with category="preference", importance="high".
 - Never claim an action completed unless you called its tool this turn. Never store passwords or secrets.`;
 
-  const keptHistory = topicShifted ? [] : history.slice(-6);
+  const keptHistory = topicShifted
+    ? []
+    : history.slice(wantsTechnicalDetail || wantsTeachingMode ? -12 : -6);
   const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [];
   for (const h of keptHistory) {
     const role = h.role === 'assistant' ? 'model' : 'user';
@@ -606,6 +714,10 @@ ${speakerBlock}${standingBlock}
   return {
     message,
     hasInlineAudio,
+    modelCascade,
+    userLevel,
+    wantsDeepNow,
+    useGrounding,
     systemInstruction,
     contents,
     bannedWords,
@@ -674,7 +786,7 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
       };
 
       try {
-        let modelUsed = MODEL_CASCADE[0];
+        let modelUsed = ctx.modelCascade[0];
         let fullText = '';
         let heardTranscript = '';
         let headerParsed = !ctx.hasInlineAudio;
@@ -683,21 +795,35 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
         let stopRequested = false;
         let ttftMs: number | null = null;
         const actions: Array<{ tool: string; args: Record<string, unknown> }> = [];
+        const sources: Array<{ title: string; uri: string }> = [];
+        const seenSourceUris = new Set<string>();
 
-        for (const model of MODEL_CASCADE) {
+        for (const model of ctx.modelCascade) {
           modelUsed = model;
+          const thinkingLevel = getWorkerThinkingLevel(model, ctx.userLevel, ctx.wantsDeepNow);
           const url = `${GEMINI_BASE}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
-          const upstream = await fetch(url, {
+          const makeReqBody = (withGrounding: boolean) => ({
+            systemInstruction: { parts: [{ text: ctx.systemInstruction }] },
+            contents: ctx.contents,
+            generationConfig: { thinkingConfig: { thinkingLevel } },
+            tools: withGrounding ? [{ googleSearch: {} }, ...ctx.tools] : ctx.tools,
+            ...(withGrounding ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
+          });
+          let upstream = await fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              systemInstruction: { parts: [{ text: ctx.systemInstruction }] },
-              contents: ctx.contents,
-              tools: ctx.tools,
-            }),
+            body: JSON.stringify(makeReqBody(ctx.useGrounding)),
           });
+          if (!upstream.ok && ctx.useGrounding && upstream.status === 400) {
+            upstream = await fetch(url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(makeReqBody(false)),
+            });
+          }
           if (!upstream.ok || !upstream.body) {
             if (
+              upstream.status === 400 ||
               upstream.status === 404 ||
               upstream.status === 408 ||
               upstream.status === 429 ||
@@ -770,12 +896,23 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
                   content?: {
                     parts?: Array<{ text?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }>;
                   };
+                  groundingMetadata?: {
+                    groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+                  };
                 }>;
               };
               try {
                 chunk = JSON.parse(raw);
               } catch {
                 continue;
+              }
+              const gChunks = chunk.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+              for (const gc of gChunks) {
+                const uri = gc?.web?.uri;
+                if (uri && /^https?:\/\//i.test(uri) && !seenSourceUris.has(uri) && sources.length < 8) {
+                  seenSourceUris.add(uri);
+                  sources.push({ title: gc.web?.title || uri, uri });
+                }
               }
               const parts = chunk.candidates?.[0]?.content?.parts || [];
               for (const part of parts) {
@@ -874,7 +1011,7 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
             reply: finalReply,
             ...(heardTranscript ? { transcript: heardTranscript } : {}),
             actions,
-            sources: [],
+            sources,
             modelUsed,
             latencyMs: Date.now() - startedAt,
             ttftMs: ttftMs ?? Date.now() - startedAt,
@@ -907,19 +1044,30 @@ async function handleChat(request: Request, env: CfEnv): Promise<Response> {
   const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
   const ctx = buildPromptContext(body);
 
-  for (const model of MODEL_CASCADE) {
+  for (const model of ctx.modelCascade) {
+    const thinkingLevel = getWorkerThinkingLevel(model, ctx.userLevel, ctx.wantsDeepNow);
     const url = `${GEMINI_BASE}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const upstream = await fetch(url, {
+    const makeReqBody = (withGrounding: boolean) => ({
+      systemInstruction: { parts: [{ text: ctx.systemInstruction }] },
+      contents: ctx.contents,
+      generationConfig: { thinkingConfig: { thinkingLevel } },
+      tools: withGrounding ? [{ googleSearch: {} }, ...ctx.tools] : ctx.tools,
+      ...(withGrounding ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
+    });
+    let upstream = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: ctx.systemInstruction }] },
-        contents: ctx.contents,
-        tools: ctx.tools,
-      }),
+      body: JSON.stringify(makeReqBody(ctx.useGrounding)),
     });
+    if (!upstream.ok && ctx.useGrounding && upstream.status === 400) {
+      upstream = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(makeReqBody(false)),
+      });
+    }
     if (!upstream.ok) {
-      if (upstream.status === 429 || upstream.status === 503 || upstream.status === 404) continue;
+      if (upstream.status === 400 || upstream.status === 429 || upstream.status === 503 || upstream.status === 404) continue;
       return jsonResponse({ error: await upstream.text().catch(() => 'Gemini API error') }, upstream.status);
     }
     const data = (await upstream.json()) as {
@@ -927,18 +1075,30 @@ async function handleChat(request: Request, env: CfEnv): Promise<Response> {
         content?: {
           parts?: Array<{ text?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }>;
         };
+        groundingMetadata?: {
+          groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+        };
       }>;
     };
     const parts = data.candidates?.[0]?.content?.parts || [];
     const actions = parts
       .filter((p) => p.functionCall?.name)
       .map((p) => ({ tool: p.functionCall!.name!, args: p.functionCall!.args || {} }));
+    const sources: Array<{ title: string; uri: string }> = [];
+    const seenUris = new Set<string>();
+    for (const gc of data.candidates?.[0]?.groundingMetadata?.groundingChunks || []) {
+      const uri = gc?.web?.uri;
+      if (uri && /^https?:\/\//i.test(uri) && !seenUris.has(uri) && sources.length < 8) {
+        seenUris.add(uri);
+        sources.push({ title: gc.web?.title || uri, uri });
+      }
+    }
     const rawReply = parts.map((p) => p.text || '').join('').trim();
     const reply = sanitizeForbiddenUserWords(
       rawReply || (actions.length > 0 ? 'Done — updated across your workspace.' : 'Got it.'),
       ctx.bannedWords
     );
-    return jsonResponse({ reply, actions, sources: [], modelUsed: model });
+    return jsonResponse({ reply, actions, sources, modelUsed: model });
   }
   return jsonResponse({ error: 'All Gemini models are currently busy.' }, 503);
 }
