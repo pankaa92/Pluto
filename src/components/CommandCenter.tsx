@@ -52,7 +52,7 @@ import {
   parseFingerprint,
   type VoiceFingerprint,
 } from '../lib/voiceIdentity';
-import { isStopVoiceIntent } from '../lib/commandPolicy';
+import { extractBrowserLaunchLink, isStopVoiceIntent } from '../lib/commandPolicy';
 import { isWakeOnlyUtterance, matchWakePhrase } from '../lib/wakeWord';
 import {
   isDiagnosticQuestion,
@@ -121,6 +121,7 @@ interface CommandCenterProps {
     silent?: boolean;
     stopRequested?: boolean;
     actions?: ExecutedActionRecord[];
+    sources?: Array<{ title: string; uri: string }>;
   }>;
   onExecuteActions?: (
     rawActions: Array<{ tool: string; args: Record<string, unknown> }>
@@ -429,6 +430,11 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
   const [streamingReply, setStreamingReply] = useState<string | null>(null);
   const [activeTimers, setActiveTimers] = useState<ActiveTimer[]>([]);
   const [showChatInterface, setShowChatInterface] = useState(false);
+  const [pendingQuickAction, setPendingQuickAction] = useState<{
+    id: number;
+    summary: string;
+    links: Array<{ title: string; uri: string }>;
+  } | null>(null);
   const [quotaUsage, setQuotaUsage] = useState<DailyQuotaUsage>(() => loadDailyQuotaUsage());
   const [desktopAgent, setDesktopAgent] = useState<DesktopAgentState>(() => getDesktopAgentState());
   const voiceProfilesRef = useRef<VoiceProfile[]>(voiceProfiles);
@@ -2787,6 +2793,39 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         }
       }
 
+      // Surface an unmistakable 1-tap action banner whenever PLUTO prepares a mobile/web launch command
+      const hasDispatchAction = Boolean(
+        result.actions?.some((a) => a.tool === 'dispatch_computer_command')
+      );
+      const actionLinkMap = new Map<string, { title: string; uri: string }>();
+      for (const src of result.sources || []) {
+        if (!src?.uri) continue;
+        const isNativeOrAppLink = /^(tel:|sms:|mailto:|shortcuts:|https:\/\/wa\.me\/|https:\/\/(?:www\.)?google\.com\/maps|https:\/\/maps\.google\.com)/i.test(
+          src.uri
+        );
+        if (isNativeOrAppLink || (hasDispatchAction && /^https?:\/\//i.test(src.uri))) {
+          actionLinkMap.set(src.uri, { title: src.title || 'Open Link', uri: src.uri });
+        }
+      }
+      for (const act of result.actions || []) {
+        if (act.tool === 'dispatch_computer_command' && act.summary) {
+          const fallbackLink = extractBrowserLaunchLink('', act.summary);
+          if (fallbackLink && !actionLinkMap.has(fallbackLink.uri)) {
+            actionLinkMap.set(fallbackLink.uri, fallbackLink);
+          }
+        }
+      }
+      if (actionLinkMap.size > 0) {
+        const dispatchSummary =
+          result.actions?.find((a) => a.tool === 'dispatch_computer_command')?.summary ||
+          Array.from(actionLinkMap.values())[0].title;
+        setPendingQuickAction({
+          id: Date.now(),
+          summary: dispatchSummary,
+          links: Array.from(actionLinkMap.values()).slice(0, 3),
+        });
+      }
+
       const curStage = activeSpeakerRef.current?.enrollmentStage;
       const isVoiceHandoffStage =
         curStage === 'ask_other_person' ||
@@ -4646,6 +4685,29 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               setCoreState('listening');
             }
           } else if (msg.type === 'action' && Array.isArray(msg.actions) && msg.actions.length > 0) {
+            const liveLinks: Array<{ title: string; uri: string }> = [];
+            let liveSummary = '';
+            for (const act of msg.actions) {
+              if (act?.tool === 'dispatch_computer_command') {
+                const args = (act.args || {}) as Record<string, unknown>;
+                const link = extractBrowserLaunchLink(
+                  String(args.appName || ''),
+                  String(args.command || ''),
+                  String(args.reason || '')
+                );
+                if (link && !liveLinks.some((l) => l.uri === link.uri)) {
+                  liveLinks.push(link);
+                  if (!liveSummary) liveSummary = String(args.appName || args.command || link.title);
+                }
+              }
+            }
+            if (liveLinks.length > 0) {
+              setPendingQuickAction({
+                id: Date.now(),
+                summary: liveSummary || liveLinks[0].title,
+                links: liveLinks.slice(0, 3),
+              });
+            }
             void onExecuteActionsRef.current?.(msg.actions);
           } else if (msg.type === 'error') {
             handleDisconnect(msg.message || 'Live voice busy — switched to Voice Dialogue.');
@@ -5114,6 +5176,57 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
 
   const renderCommandAlerts = () => (
     <>
+      {pendingQuickAction && pendingQuickAction.links.length > 0 && (
+        <div
+          role="region"
+          aria-label="Prepared mobile action"
+          className="flex flex-col gap-2.5 rounded-xl bg-[#00D9FF]/12 border border-[#00D9FF]/50 shadow-[0_0_24px_rgba(0,217,255,0.12)] px-3.5 py-3 text-left"
+        >
+          <div className="flex items-start justify-between gap-2.5">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-lg bg-[#00D9FF]/20 border border-[#00D9FF]/40 flex items-center justify-center text-[#75ECFF] shrink-0 mt-0.5">
+                {renderSourceIcon(pendingQuickAction.links[0].uri)}
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs sm:text-sm font-semibold text-[#F3F8FF] truncate">
+                  Action Ready: {pendingQuickAction.summary}
+                </p>
+                <p className="text-[11px] text-[#75ECFF]/85">
+                  Tap once to open — mobile browsers require a tap to launch apps.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPendingQuickAction(null)}
+              aria-label="Dismiss action"
+              className="p-1 rounded-lg text-[#91A5BE] hover:text-white hover:bg-[#0F1E36] cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {pendingQuickAction.links.map((link, idx) => {
+              const deviceUri = isDeviceSchemeUri(link.uri);
+              return (
+                <a
+                  key={`${pendingQuickAction.id}-${idx}`}
+                  href={link.uri}
+                  {...(deviceUri ? {} : { target: '_blank', rel: 'noopener noreferrer' })}
+                  onClick={() => {
+                    setTimeout(() => setPendingQuickAction(null), 250);
+                  }}
+                  className="inline-flex items-center justify-center gap-2 min-h-[44px] sm:min-h-[38px] px-4 py-2 rounded-xl bg-[#00D9FF] text-[#050912] hover:bg-[#75ECFF] text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  {renderSourceIcon(link.uri)}
+                  <span>{link.title}</span>
+                </a>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {pendingApprovals.length > 0 && (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl bg-[#F59E0B]/10 border border-[#F59E0B]/35 px-3.5 py-2.5 text-xs text-left">
           <div className="flex items-start gap-2.5 min-w-0">
