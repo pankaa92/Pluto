@@ -3613,6 +3613,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           Boolean(bargeInTextRef.current) &&
           isLikelySelfEcho(instantText, bargeInTextRef.current);
         const isPhantomInstant =
+          Boolean(instantText) &&
           isPhantomAudioTranscript(instantText) &&
           (!hasSpokenEnergy || peakRms < 0.02 || lastRecConfidence < 0.78);
         if (instantText && instantAlphaLen >= 3 && !instantIsTimestamp && !isEchoOfPluto && !isPhantomInstant) {
