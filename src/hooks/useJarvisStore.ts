@@ -37,11 +37,19 @@ import {
 import {
   encodeGuiTaskPayload,
   extractBrowserLaunchLink,
+  hasExplicitDeviceActionIntent,
   isBasicSafeCommand,
   parseGuiTaskPayload,
   parseVoiceApprovalIntent,
   type ParsedGuiTaskPayload,
 } from '../lib/commandPolicy';
+import {
+  detectUserEmotion,
+  inferEmotionFromReply,
+  isPlutoEmotion,
+  mapUserEmotionToPlutoMood,
+  type PlutoEmotion,
+} from '../lib/emotionEngine';
 import {
   executeOnDesktopAgent,
   getDesktopAgentState,
@@ -1159,7 +1167,8 @@ export function useJarvisStore() {
   // Execute tool actions returned by Gemini 4 Hydrogen
   const executeJarvisActions = useCallback(
     async (
-      rawActions: Array<{ tool: string; args: Record<string, unknown> }>
+      rawActions: Array<{ tool: string; args: Record<string, unknown> }>,
+      userText?: string
     ): Promise<ExecutedActionRecord[]> => {
       if (!user || !Array.isArray(rawActions)) return [];
       const results: ExecutedActionRecord[] = [];
@@ -1239,8 +1248,32 @@ export function useJarvisStore() {
             status: 'pending',
           });
         } else if (act.tool === 'dispatch_computer_command') {
-          const appName = String(args.appName || 'Desktop Utility').trim();
-          const command = String(args.command || '').trim();
+          const command = String(args.command || args.summary || '').trim();
+          const summaryHint = String(args.reason || args.summary || '').trim();
+          const rawAppName = String(args.appName || '').trim();
+          const inferredAppName =
+            rawAppName ||
+            (/\b(?:whatsapp|whats\s*app|wa\.me)\b/i.test(`${command} ${summaryHint}`)
+              ? 'WhatsApp'
+              : /\btel:|\bcall\b|\bdial\b/i.test(`${command} ${summaryHint}`)
+              ? 'Phone'
+              : /\bsms:\b|\bsend\s+(?:an?\s+)?sms\b/i.test(`${command} ${summaryHint}`)
+              ? 'SMS'
+              : /\bmailto:|\bemail\b|\bgmail\b/i.test(`${command} ${summaryHint}`)
+              ? 'Email'
+              : /\bmaps\.google\.com|\bdirections?\b|\bnavigate\b/i.test(`${command} ${summaryHint}`)
+              ? 'Maps'
+              : /\bhttps?:\/\/|\bbrowser\b|\bchrome\b|\byoutube\b|\bgoogle\b/i.test(`${command} ${summaryHint}`)
+              ? 'Browser'
+              : 'Desktop Utility');
+          const appName = inferredAppName;
+          if (
+            typeof userText === 'string' &&
+            !hasExplicitDeviceActionIntent(userText, appName, command, summaryHint)
+          ) {
+            console.warn('Ignored unrequested device/app command:', { appName, command, userText });
+            continue;
+          }
           const targetPlatform = args.targetPlatform === 'mobile' ? 'mobile' : 'desktop';
           const steps = Array.isArray(args.steps)
             ? args.steps.map((s) => String(s))
@@ -1691,10 +1724,12 @@ export function useJarvisStore() {
         speakerProfile?: ActiveSpeakerInfo | null;
         onToken?: (partialText: string) => void;
         onTranscript?: (transcript: string) => void;
+        onEmotion?: (emotion: PlutoEmotion) => void;
         signal?: AbortSignal;
       }
     ): Promise<{
       reply: string;
+      emotion?: PlutoEmotion;
       silent?: boolean;
       stopRequested?: boolean;
       actions: ExecutedActionRecord[];
@@ -2000,6 +2035,10 @@ export function useJarvisStore() {
       let sources: GroundingSource[] = [];
       let rawActions: Array<{ tool: string; args: Record<string, unknown> }> = [];
       let serverTtftMs: number | undefined;
+      let detectedEmotion: PlutoEmotion = mapUserEmotionToPlutoMood(detectUserEmotion(trimmed));
+      if (detectedEmotion !== 'neutral') {
+        options?.onEmotion?.(detectedEmotion);
+      }
       let audioUserWrite: Promise<unknown> = userWritePromise;
 
       const effectiveSpeaker =
@@ -2188,6 +2227,7 @@ export function useJarvisStore() {
                 const parsed = JSON.parse(rawJson) as {
                   delta?: string;
                   transcript?: string;
+                  emotion?: string;
                   done?: boolean;
                   silent?: boolean;
                   stopRequested?: boolean;
@@ -2240,6 +2280,10 @@ export function useJarvisStore() {
                 if (isValidTranscript(parsed.transcript) && !userSynced && !parsed.silent) {
                   options?.onTranscript?.(parsed.transcript!);
                   audioUserWrite = syncUserMessage(parsed.transcript!);
+                }
+                if (isPlutoEmotion(parsed.emotion)) {
+                  detectedEmotion = parsed.emotion;
+                  options?.onEmotion?.(parsed.emotion);
                 }
                 if (parsed.delta) {
                   streamed += parsed.delta;
@@ -2351,18 +2395,20 @@ export function useJarvisStore() {
       let executedActions: ExecutedActionRecord[] = [];
       if (rawActions.length > 0) {
         try {
-          executedActions = await executeJarvisActions(rawActions);
+          executedActions = await executeJarvisActions(rawActions, spokenQuestion);
         } catch (err) {
           console.warn('Tool execution failed:', err);
         }
-        // Attach clickable browser launch links for safe browser/site commands if not already in sources
+        // Attach clickable browser launch links for verified safe browser/site commands if not already in sources
         for (const act of rawActions) {
           if (act.tool === 'dispatch_computer_command') {
-            const link = extractBrowserLaunchLink(
-              String(act.args?.appName || ''),
-              String(act.args?.command || ''),
-              String(act.args?.reason || '')
-            );
+            const actApp = String(act.args?.appName || '');
+            const actCmd = String(act.args?.command || act.args?.summary || '');
+            const actHint = String(act.args?.reason || act.args?.summary || '');
+            if (!hasExplicitDeviceActionIntent(spokenQuestion, actApp, actCmd, actHint)) {
+              continue;
+            }
+            const link = extractBrowserLaunchLink(actApp, actCmd, actHint);
             if (link && !sources.some((s) => s.uri === link.uri)) {
               sources = [...sources, link].slice(0, LIMITS.MAX_ARRAY_ITEMS);
             }
@@ -2431,7 +2477,21 @@ export function useJarvisStore() {
         }
       })();
 
-      return { reply: replyText, actions: executedActions, sources, latencyMs, ttftMs: serverTtftMs };
+      const finalEmotion: PlutoEmotion =
+        detectedEmotion !== 'neutral'
+          ? detectedEmotion
+          : (() => {
+              const fromText = mapUserEmotionToPlutoMood(detectUserEmotion(spokenQuestion));
+              return fromText !== 'neutral' ? fromText : inferEmotionFromReply(replyText);
+            })();
+      return {
+        reply: replyText,
+        emotion: finalEmotion,
+        actions: executedActions,
+        sources,
+        latencyMs,
+        ttftMs: serverTtftMs,
+      };
     },
     [
       user,

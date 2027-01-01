@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { CoreState } from '../types/jarvis';
+import { EMOTION_PROFILES, type PlutoEmotion } from '../lib/emotionEngine';
 
 interface JarvisCoreProps {
   state: CoreState;
   audioLevel: number; // 0..1 normalized live mic or speech amplitude
+  emotion?: PlutoEmotion;
   onCoreClick?: () => void;
   compact?: boolean;
 }
@@ -29,14 +31,17 @@ const STATE_COLORS: Record<CoreState, { primary: string; rgb: string }> = {
 export const JarvisCore: React.FC<JarvisCoreProps> = ({
   state,
   audioLevel,
+  emotion = 'neutral',
   onCoreClick,
   compact = false,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stateRef = useRef<CoreState>(state);
+  const emotionRef = useRef<PlutoEmotion>(emotion);
   const audioRef = useRef<number>(audioLevel);
   const smoothAudioRef = useRef<number>(0.1);
   stateRef.current = state;
+  emotionRef.current = emotion;
   audioRef.current = audioLevel;
 
   const [waveTick, setWaveTick] = useState(0);
@@ -85,30 +90,40 @@ export const JarvisCore: React.FC<JarvisCoreProps> = ({
       ctx.clearRect(0, 0, cssSize, cssSize);
 
       const curState = stateRef.current;
+      const curEmotion = emotionRef.current;
+      const moodProfile = EMOTION_PROFILES[curEmotion] || EMOTION_PROFILES.neutral;
+      const useMoodColor =
+        curEmotion !== 'neutral' &&
+        (curState === 'idle' || curState === 'speaking' || curState === 'listening');
       const targetLvl = Math.min(1, Math.max(0.08, audioRef.current));
       smoothAudioRef.current += (targetLvl - smoothAudioRef.current) * 0.22;
       const lvl = smoothAudioRef.current;
-      const { rgb } = STATE_COLORS[curState];
+      const rgb = useMoodColor ? moodProfile.rgb : STATE_COLORS[curState].rgb;
 
       const cx = cssSize / 2;
       const cy = cssSize / 2;
       const baseR = compact ? 42 : 74;
       const radius = baseR + (curState === 'idle' ? 0 : lvl * (compact ? 6 : 9));
 
-      // Soft inner core atmospheric bloom (brightens with live voice energy)
-      const bloomAlpha = curState === 'idle' ? 0.24 : Math.min(0.5, 0.28 + lvl * 0.24);
+      // Soft inner core atmospheric bloom (brightens with live voice energy & shifts with mood)
+      const bloomAlpha =
+        curState === 'idle'
+          ? useMoodColor
+            ? 0.3
+            : 0.24
+          : Math.min(0.54, 0.28 + lvl * 0.24);
       const grad = ctx.createRadialGradient(cx, cy, radius * 0.08, cx, cy, radius * 1.48);
       grad.addColorStop(0, `rgba(${rgb}, ${bloomAlpha.toFixed(2)})`);
-      grad.addColorStop(0.55, `rgba(59, 130, 246, 0.1)`);
+      grad.addColorStop(0.55, useMoodColor ? `rgba(${rgb}, 0.12)` : `rgba(59, 130, 246, 0.1)`);
       grad.addColorStop(1, 'rgba(5, 9, 18, 0)');
       ctx.fillStyle = grad;
       ctx.beginPath();
       ctx.arc(cx, cy, radius * 1.48, 0, Math.PI * 2);
       ctx.fill();
 
-      // Rotate gently (faster when thinking/speaking/listening)
+      // Rotate gently (modulated by state and emotional cadence)
       if (!prefersReduced) {
-        const speed =
+        const baseSpeed =
           curState === 'thinking'
             ? 0.024
             : curState === 'identifying'
@@ -120,7 +135,7 @@ export const JarvisCore: React.FC<JarvisCoreProps> = ({
             : curState === 'listening'
             ? 0.011 + lvl * 0.012
             : 0.005;
-        angleY += speed;
+        angleY += baseSpeed * (useMoodColor ? moodProfile.motionScale : 1);
         angleX = 0.24 + Math.sin(angleY * 0.5) * 0.1;
       }
 
@@ -183,7 +198,9 @@ export const JarvisCore: React.FC<JarvisCoreProps> = ({
             Math.cos(pB) * Math.sin(theta) * radius
           );
           const dAvg = (a.depth + b.depth) * 0.5;
-          ctx.strokeStyle = `rgba(117, 236, 255, ${(0.06 + dAvg * 0.3).toFixed(3)})`;
+          ctx.strokeStyle = useMoodColor
+            ? `rgba(${rgb}, ${(0.07 + dAvg * 0.34).toFixed(3)})`
+            : `rgba(117, 236, 255, ${(0.06 + dAvg * 0.3).toFixed(3)})`;
           ctx.lineWidth = dAvg > 0.55 ? 0.95 : 0.55;
           ctx.beginPath();
           ctx.moveTo(a.px, a.py);
@@ -279,12 +296,18 @@ export const JarvisCore: React.FC<JarvisCoreProps> = ({
       ctx.clearRect(0, 0, cssW, cssH);
 
       const curState = stateRef.current;
+      const curEmotion = emotionRef.current;
+      const moodProfile = EMOTION_PROFILES[curEmotion] || EMOTION_PROFILES.neutral;
+      const useMoodColor =
+        curEmotion !== 'neutral' &&
+        (curState === 'idle' || curState === 'speaking' || curState === 'listening');
       const target = Math.min(1, Math.max(0.08, audioRef.current));
       smoothAmp += (target - smoothAmp) * 0.24;
-      const { primary, rgb } = STATE_COLORS[curState];
+      const primary = useMoodColor ? moodProfile.primary : STATE_COLORS[curState].primary;
+      const rgb = useMoodColor ? moodProfile.rgb : STATE_COLORS[curState].rgb;
 
       const isActive = curState !== 'idle';
-      const speed =
+      const baseSpeed =
         curState === 'speaking'
           ? 0.14 + smoothAmp * 0.12
           : curState === 'interrupted'
@@ -297,7 +320,7 @@ export const JarvisCore: React.FC<JarvisCoreProps> = ({
           ? 0.16
           : 0.035;
       if (!prefersReduced) {
-        phase += speed;
+        phase += baseSpeed * (useMoodColor ? moodProfile.motionScale : 1);
       }
 
       const midY = cssH / 2;
@@ -379,7 +402,17 @@ export const JarvisCore: React.FC<JarvisCoreProps> = ({
 
   const sizeClass = compact ? 'w-28 h-28 sm:w-36 sm:h-36' : 'w-60 h-60 sm:w-68 sm:h-68';
   const boost = Math.min(1, Math.max(0.08, audioLevel));
-  const ringColor = STATE_COLORS[state].primary;
+  const moodProfile = EMOTION_PROFILES[emotion] || EMOTION_PROFILES.neutral;
+  const useMoodColor =
+    emotion !== 'neutral' &&
+    (state === 'idle' || state === 'speaking' || state === 'listening');
+  const ringColor = useMoodColor ? moodProfile.primary : STATE_COLORS[state].primary;
+  const displayLabel =
+    state === 'idle' && emotion !== 'neutral'
+      ? moodProfile.label
+      : state === 'speaking' && emotion !== 'neutral'
+      ? moodProfile.label
+      : STATE_LABELS[state];
 
   const barCount = compact ? 20 : 36;
   const bars = Array.from({ length: barCount }, (_, i) => {
@@ -472,7 +505,7 @@ export const JarvisCore: React.FC<JarvisCoreProps> = ({
             } font-medium uppercase`}
             style={{ color: ringColor }}
           >
-            {STATE_LABELS[state]}
+            {displayLabel}
           </span>
         </div>
       </button>

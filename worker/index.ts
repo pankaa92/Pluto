@@ -387,10 +387,12 @@ const SET_TIMER_DECL = {
 
 const DISPATCH_COMPUTER_DECL = {
   name: 'dispatch_computer_command',
-  description: 'Open a website/app or create a 1-tap mobile action (call, SMS, WhatsApp, email, maps).',
+  description:
+    'ONLY call when the user EXPLICITLY asks in their LATEST message to open/launch a website or app, search the web, place a call, send a WhatsApp/SMS/email, or get Maps directions. NEVER call during casual conversation, greetings, or coding/learning questions.',
   parameters: {
     type: 'OBJECT',
     properties: {
+      appName: { type: 'STRING', description: 'Short app name such as WhatsApp, Phone, SMS, Email, Maps, or Browser.' },
       command: { type: 'STRING' },
       summary: { type: 'STRING' },
       targetPlatform: { type: 'STRING', description: 'desktop or mobile' },
@@ -398,6 +400,118 @@ const DISPATCH_COMPUTER_DECL = {
     required: ['command', 'summary'],
   },
 };
+
+function hasPossibleDeviceActionKeyword(text: string): boolean {
+  if (!text.trim()) return false;
+  return /\b(?:open|launch|browse|visit|go\s+to|search|google|whatsapp|whats\s*app|watsapp|call|dial|ring|sms|text|email|mail|gmail|maps?|directions?|navigate|route|shortcut|youtube|github|wikipedia|chrome|browser|khol|kholo|chalao|bhej|bhejo|rasta|milao)\b|https?:\/\/\S+|वॉट्सऐप|व्हाट्सएप|वाट्सएप|खोल|भेज|कॉल/i.test(
+    text
+  );
+}
+
+function hasExplicitDeviceActionIntent(
+  userText: string,
+  appName: string,
+  command: string,
+  summary = ''
+): boolean {
+  const utterance = userText.replace(/\[HEARD:\s*([^\]]*)\]/gi, '$1').trim();
+  if (!utterance) return false;
+  const target = `${appName} ${command} ${summary}`.toLowerCase();
+  const lower = utterance.toLowerCase();
+
+  if (/\b(?:whatsapp|whats\s*app|watsapp|wa\.me)\b/i.test(target)) {
+    const mentionsWhatsApp =
+      /\b(?:whatsapp|whats\s*app|watsapp|wa\.me)\b|वॉट्सऐप|व्हाट्सएप|वाट्सएप/i.test(utterance);
+    if (!mentionsWhatsApp) return false;
+    const asksConceptual =
+      /^(?:how\s+(?:does|do|is|to\s+(?:build|code|clone))|what\s+is|why\s+(?:does|is)|explain|teach|compare|difference\s+between)\b/i.test(
+        lower
+      );
+    const hasActionVerb =
+      /\b(?:open|launch|start|send|msg|message|text|chat|call|ping|khol|kholo|khol\s*do|bhej|bhejo|bhej\s*do|karo|kar\s*do)\b|खोल|भेज/i.test(
+        utterance
+      );
+    return !asksConceptual || hasActionVerb;
+  }
+
+  if (
+    /^(?:phone|dialer|call)(?:\s+app)?$/i.test(appName.trim()) ||
+    /\btel:\S+/i.test(target) ||
+    /\b(?:place|make)\s+(?:a\s+)?(?:phone\s+)?call\b/i.test(target)
+  ) {
+    return /\b(?:call|dial|ring|phone\s+kar|call\s+kar|call\s+laga|bulao|milao)\b|कॉल|मिलाओ|फ़ोन\s*कर|फोन\s*कर/i.test(
+      utterance
+    );
+  }
+
+  if (
+    /^(?:sms|messages|messaging)(?:\s+app)?$/i.test(appName.trim()) ||
+    /\bsms:\S+/i.test(target) ||
+    /\bsend\s+(?:an?\s+)?sms\b/i.test(target)
+  ) {
+    return /\b(?:sms|text\s+(?:message|kar|him|her|to|\+?\d)|send\s+(?:a\s+|an\s+)?(?:sms|text|message)|message\s+bhej|msg\s+bhej|bhejo)\b|एसएमएस|मैसेज|भेज/i.test(
+      utterance
+    );
+  }
+
+  if (
+    /^(?:email|mail|gmail)(?:\s+app)?$/i.test(appName.trim()) ||
+    /\bmailto:\S+/i.test(target) ||
+    /\bsend\s+(?:an?\s+)?(?:email|mail)\b/i.test(target)
+  ) {
+    return /\b(?:email|e-mail|gmail|mail\s+(?:kar|bhej|send|compose|open)|send\s+(?:an?\s+)?(?:email|mail)|open\s+(?:gmail|email|mail)|khol\s*(?:do)?\s*(?:gmail|mail))\b|ईमेल|मेल\s*भेज/i.test(
+      utterance
+    );
+  }
+
+  if (
+    /^(?:maps|google\s*maps|directions|navigation)(?:\s+app)?$/i.test(appName.trim()) ||
+    /\bmaps\.google\.com\b/i.test(target)
+  ) {
+    return /\b(?:maps?|directions?|navigate|navigation|route|rasta|nearest|near\s+me)\b|रास्ता|मैप/i.test(
+      utterance
+    );
+  }
+
+  if (/\bshortcuts?:\/\//i.test(target) || /\bapple\s*shortcuts?\b/i.test(target)) {
+    return /\bshortcuts?\b/i.test(utterance);
+  }
+
+  const hasLaunchVerb =
+    /\b(?:open|launch|start|browse|visit|go\s+to|search(?:\s+for|\s+on|\s+the\s+web)?|google|play|close|shut|kill|restart|run\s+(?:the\s+|my\s+)?(?:command|app|script|terminal|diagnostics|shortcut)|execute|khol|kholo|khol\s*do|chalao|chala\s*do|band\s*kar|search\s+kar|laga\s*do|lagao)\b|खोल|खोलो|चलाओ|बंद\s*कर/i.test(
+      utterance
+    );
+  const hasExplicitUrl = /\bhttps?:\/\/\S+|\b[a-z0-9-]+\.(?:com|org|net|io|dev|in|co|ai)\b/i.test(
+    utterance
+  );
+  if (!hasLaunchVerb && !hasExplicitUrl) return false;
+
+  if (
+    /^(?:how\s+(?:do|can|to)|what\s+(?:is|are)|why\s+(?:is|does)|explain|teach\s+me|tell\s+me\s+how|write\s+(?:a|an|me)?\s*code|debug|fix\s+(?:this|my)\s+code|kaise\s+(?:run|open|karu|kare))\b/i.test(
+      lower
+    ) &&
+    !/\bplease\s+(?:open|launch|go\s+to|search|google|call|send)\b/i.test(lower)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function filterWorkerActions(
+  rawActions: Array<{ tool: string; args: Record<string, unknown> }>,
+  userText: string
+): Array<{ tool: string; args: Record<string, unknown> }> {
+  return rawActions.filter((act) => {
+    if (act.tool !== 'dispatch_computer_command') return true;
+    const args = act.args || {};
+    return hasExplicitDeviceActionIntent(
+      userText,
+      String(args.appName || ''),
+      String(args.command || ''),
+      String(args.reason || args.summary || '')
+    );
+  });
+}
 
 function buildPromptContext(body: Record<string, unknown>) {
   const message = String(body.message || '');
@@ -696,6 +810,10 @@ function buildPromptContext(body: Record<string, unknown>) {
       ? 'VOICE turn: speak in ONE cohesive, smooth flow of complete conversational sentences (1-3 crisp sentences for quick replies). Never stop mid-sentence or use markdown bullets.'
       : 'Answer clearly, concisely, and naturally.';
 
+  const userMood = detectWorkerUserEmotion(message);
+  const initialPlutoMood = mapWorkerUserEmotionToMood(userMood);
+  const emotionGuidance = getWorkerEmotionGuidance(userMood);
+
   const systemInstruction = `You are PLUTO (Personal Learning & Universal Technology Operator), ${
     isNonOwner
       ? `a sharp, warm, trusted personal AI companion (Account owner: ${operatorName}; CURRENTLY talking with ${nonOwnerName}, NOT ${operatorName})`
@@ -706,10 +824,12 @@ function buildPromptContext(body: Record<string, unknown>) {
 ${speakerBlock}${standingBlock}${engineeringTutorBlock}
 - Always address the person speaking by their own name (${isNonOwner ? nonOwnerName : operatorName})${isNonOwner ? ` — NEVER call them "${operatorName}"` : ''}. If someone introduces themselves inside audio or text with another name, greet them by that name.
 - ${styleLine}
+- EMOTIONAL INTELLIGENCE: ${emotionGuidance} Express genuine warmth, empathy, curiosity, playful humor, or encouragement naturally through word choice and rhythm—never flat or robotic (and never claim biological feelings).
 - ${topicRule}
 - ${languagePolicy}
 - Proactively learn & save meaningful personal details from everyday conversation (family/wife names, work/projects/goals, phone/email contacts, likes/dislikes/allergies/diet, routines, standing rules) via save_memory. Whenever the user asks you to stop/avoid/always do something (e.g. "don't use arre", "call me X"), immediately call save_memory with category="preference", importance="high".
-- Never claim an action completed unless you called its tool this turn. Never store passwords or secrets.`;
+- Never claim an action completed unless you called its tool this turn. Never store passwords or secrets.
+- STRICT TOOL RESTRAINT: NEVER call dispatch_computer_command (especially NOT for WhatsApp, calls, SMS, email, or opening apps) unless the user EXPLICITLY asked for that exact app or action in their LATEST message. When in doubt, answer conversationally without calling any device/app tool.`;
 
   const keptHistory = topicShifted
     ? []
@@ -738,7 +858,7 @@ ${speakerBlock}${standingBlock}${engineeringTutorBlock}
     userParts.push({
       text: message.trim()
         ? message
-        : 'Listen ONLY to the attached audio clip (ignore chat history when deciding if anyone spoke). If silent, hum, breathing, clicks, or noise, output ONLY "[SILENT]" (never output timestamps like "00:00", NEVER copy earlier messages from history, and NEVER hallucinate "Thank you", "Thanks for watching", "Dhanyavaad", "Shukriya", or "Bye"). Otherwise write "[HEARD: <short verbatim words inside this audio>]" followed by a newline, then answer ONLY that spoken topic concisely. Never say "thank you bolne ki kya zaroorat hai" unless the user unmistakably thanked you.',
+        : 'Listen ONLY to the attached audio clip (ignore chat history when deciding if anyone spoke). If silent, hum, breathing, clicks, or noise, output ONLY "[SILENT]" (never output timestamps like "00:00", NEVER copy earlier messages from history, and NEVER hallucinate "Thank you", "Thanks for watching", "Dhanyavaad", "Shukriya", or "Bye"). Otherwise listen to BOTH the words and the speaker\'s vocal tone (tired, stressed, sad, warm, laughing, excited), write "[HEARD: <short verbatim words inside this audio>] [MOOD: <one of: neutral, warm, excited, playful, empathetic, comforting, calm, focused, proud, curious>]" followed by a newline, then answer ONLY that spoken topic matching that emotional mood genuinely. Never say "thank you bolne ki kya zaroorat hai" unless the user unmistakably thanked you.',
     });
   } else {
     userParts.push({ text: message });
@@ -758,6 +878,7 @@ ${speakerBlock}${standingBlock}${engineeringTutorBlock}
     wantsDeepNow,
     useGrounding,
     systemInstruction,
+    initialPlutoMood,
     contents,
     bannedWords,
     hasHistory: history.length > 0,
@@ -773,7 +894,14 @@ ${speakerBlock}${standingBlock}${engineeringTutorBlock}
           .trim()
       )
       .filter((s) => s.length >= 24),
-    tools: [{ functionDeclarations: [SAVE_MEMORY_DECL, CREATE_TASK_DECL, SET_TIMER_DECL, DISPATCH_COMPUTER_DECL] }],
+    tools: [
+      {
+        functionDeclarations:
+          hasInlineAudio || hasPossibleDeviceActionKeyword(message)
+            ? [SAVE_MEMORY_DECL, CREATE_TASK_DECL, SET_TIMER_DECL, DISPATCH_COMPUTER_DECL]
+            : [SAVE_MEMORY_DECL, CREATE_TASK_DECL, SET_TIMER_DECL],
+      },
+    ],
   };
 }
 
@@ -796,19 +924,136 @@ function formatTextForSpeech(raw: string): string {
     .slice(0, 2400);
 }
 
-function buildVoiceDirection(style: string, text: string, rate: number): string {
+type WorkerMood =
+  | 'neutral'
+  | 'warm'
+  | 'excited'
+  | 'playful'
+  | 'empathetic'
+  | 'comforting'
+  | 'calm'
+  | 'focused'
+  | 'proud'
+  | 'curious';
+
+const WORKER_EMOTION_VOICE_CUE: Record<WorkerMood, { cue: string; rateScale: number }> = {
+  neutral: { cue: '', rateScale: 1.0 },
+  warm: { cue: 'Deliver with genuine warmth, a gentle smile in your voice, and close-friend closeness.', rateScale: 0.98 },
+  excited: { cue: 'Deliver with bright authentic enthusiasm, smiling energy, lively upward inflection, and buoyant rhythm.', rateScale: 1.08 },
+  playful: { cue: 'Deliver with lighthearted warmth, a playful smile in your voice, nimble timing, and easy banter.', rateScale: 1.04 },
+  empathetic: { cue: 'Deliver with genuine soft empathy, gentler warmer tone, unhurried compassionate pacing, and tender pauses.', rateScale: 0.9 },
+  comforting: { cue: 'Deliver with soft, cozy, reassuring warmth and a calm unhurried pace like a caring close friend.', rateScale: 0.88 },
+  calm: { cue: 'Deliver with grounded, calm, steady reassurance—composed, supportive, and unhurried.', rateScale: 0.93 },
+  focused: { cue: 'Deliver clearly, patiently, and encouragingly like a sharp supportive mentor.', rateScale: 0.97 },
+  proud: { cue: 'Deliver with warm encouraging pride, bright affirming energy, and genuine happiness for their win.', rateScale: 1.04 },
+  curious: { cue: 'Deliver with engaged intrigue, subtle lively curiosity, and thoughtful spark.', rateScale: 1.02 },
+};
+
+function isWorkerMood(v: unknown): v is WorkerMood {
+  return typeof v === 'string' && v in WORKER_EMOTION_VOICE_CUE;
+}
+
+function detectWorkerUserEmotion(text: string): string {
+  const lower = String(text || '').toLowerCase().trim();
+  if (!lower) return 'neutral';
+  if (/\b(frustrat|annoy|irritat|angry|mad|broken|not working|doesn't work|hate|stuck|failed|ugh|gussa|bekar|pareshan|chal nahi|dimag kharab)\b/i.test(lower) || /[😡🤬😤]/.test(lower)) return 'frustrated';
+  if (/\b(exhausted|sleepy|burnt out|burnout|drained|so tired|very tired|neend|thak gaya|thak gayi|thaka hua|thakan)\b/i.test(lower) || /[😴🥱😪]/.test(lower)) return 'tired';
+  if (/\b(lonely|alone|mood off|feeling low|down today|demotivated|depressed|heartbroken|mann nahi|man nahi|akela|udas|dukhi)\b/i.test(lower) || /[😔😢😭💔😞]/.test(lower)) return 'low';
+  if (/\b(stressed|stress|overwhelmed|anxious|worried|nervous|too much|deadline|panic|tension|pressure|darr lag|ghabrahat)\b/i.test(lower) || /[😰😨😫😩]/.test(lower)) return 'stressed';
+  if (/\b(confused|don't understand|dont understand|didn't get|lost|unclear|samajh nahi|samjha nahi|matlab kya)\b/i.test(lower) || /[😕🤔]/.test(lower)) return 'confused';
+  if (/\b(disappointed|sad|upset|let down|unfortunately|regret|bura laga|afsos|mood kharab)\b/i.test(lower)) return 'disappointed';
+  if (/\b(thank you|thanks|thx|tysm|shukriya|dhanyavaad|appreciate|grateful|you're the best|love you|dil se)\b/i.test(lower) || /[🙏❤️🥰💕]/.test(lower)) return 'grateful';
+  if (/\b(haha|hehe|lol|lmao|rofl|joking|just kidding|jk|funny|sarcasm|roast|bored|mazak|joke)\b/i.test(lower) || /[😂🤣😆😜]/.test(lower)) return 'humorous';
+  if (/\b(awesome|amazing|excited|great news|finally worked|love it|fantastic|yay|woohoo|got the job|passed|won|maza aa gaya|badhiya|shandaar|superb|hyped|kamal|zabardast)\b/i.test(lower) || /[🎉🥳🔥🤩😁]/.test(lower) || /!{2,}/.test(lower)) return 'excited';
+  if (/\b(curious|wonder|why does|what if|interesting|jaanna hai)\b/i.test(lower)) return 'curious';
+  return 'neutral';
+}
+
+function mapWorkerUserEmotionToMood(userEmotion: string): WorkerMood {
+  switch (userEmotion) {
+    case 'frustrated':
+    case 'stressed':
+      return 'calm';
+    case 'tired':
+      return 'comforting';
+    case 'low':
+    case 'disappointed':
+      return 'empathetic';
+    case 'confused':
+      return 'focused';
+    case 'grateful':
+      return 'warm';
+    case 'excited':
+      return 'excited';
+    case 'humorous':
+      return 'playful';
+    case 'curious':
+      return 'curious';
+    default:
+      return 'neutral';
+  }
+}
+
+function getWorkerEmotionGuidance(userEmotion: string): string {
+  switch (userEmotion) {
+    case 'frustrated': return 'User sounds frustrated: stay calm and on their side, validate briefly, jump straight to fixing it.';
+    case 'stressed': return 'User feels stressed: radiate calm reassurance, simplify to one clear next step.';
+    case 'tired': return 'User sounds tired: speak gently, warmly, and effortlessly—light and soothing.';
+    case 'low': return 'User feels low: be genuinely warm, tender, present, and unhurried—no toxic positivity.';
+    case 'confused': return 'User is confused: drop jargon, stay patient, give one crystal-clear everyday analogy.';
+    case 'disappointed': return 'User is disappointed: be candid and kind, offer a practical Plan B.';
+    case 'grateful': return 'User is appreciative: reply with genuine heartfelt warmth like a close friend.';
+    case 'excited': return 'User is excited: genuinely match that bright joyful energy!';
+    case 'humorous': return 'User is playful: catch the vibe and banter back lightly.';
+    case 'curious': return 'User is curious: bring lively spark and one smart angle.';
+    default: return 'Warm, relaxed, emotionally attuned everyday conversation—never flat or robotic.';
+  }
+}
+
+function inferWorkerMoodFromReply(text: string): WorkerMood {
+  const lower = String(text || '').toLowerCase();
+  if (/\b(congrats|congratulations|proud of you|nailed it|well done|shabash|badhai)\b/i.test(lower)) return 'proud';
+  if (/\b(haha|hehe|mazak|joke|plot twist)\b/i.test(lower)) return 'playful';
+  if (/\b(i hear you|that sounds tough|really sorry|take your time|i'm right here|samajh sakta)\b/i.test(lower)) return 'empathetic';
+  if (/\b(rest up|take it easy|get some sleep|slow down|aaram karo)\b/i.test(lower)) return 'comforting';
+  if (/\b(awesome|amazing|love that|so exciting|maza aa|zabardast)\b/i.test(lower)) return 'excited';
+  if (/\b(breathe|step by step|no rush|calm|sort kar lenge)\b/i.test(lower)) return 'calm';
+  if (/\b(glad to help|always here|anytime|khushi hui)\b/i.test(lower)) return 'warm';
+  return 'neutral';
+}
+
+function parseWorkerMoodTag(raw: string): { mood: WorkerMood | null; cleaned: string } {
+  const m = raw.match(/\[MOOD:\s*([a-z_]+)\s*\]\s*/i);
+  if (!m) return { mood: null, cleaned: raw };
+  const c = m[1].toLowerCase().trim();
+  const mood: WorkerMood | null = isWorkerMood(c)
+    ? c
+    : c === 'happy' ? 'excited'
+    : c === 'caring' || c === 'sad' || c === 'low' ? 'empathetic'
+    : c === 'gentle' || c === 'tired' ? 'comforting'
+    : c === 'stressed' || c === 'frustrated' ? 'calm'
+    : c === 'humorous' || c === 'funny' ? 'playful'
+    : c === 'grateful' || c === 'loving' ? 'warm'
+    : null;
+  return { mood, cleaned: raw.replace(/\[MOOD:\s*[a-z_]+\s*\]\s*/gi, '') };
+}
+
+function buildVoiceDirection(style: string, text: string, rate: number, rawEmotion?: unknown): string {
   const base = style?.trim() || 'Warm, relaxed, expressive close Indian friend';
+  const mood: WorkerMood = isWorkerMood(rawEmotion) ? rawEmotion : inferWorkerMoodFromReply(text);
+  const { cue, rateScale } = WORKER_EMOTION_VOICE_CUE[mood];
+  const adjustedRate = rate * rateScale;
   const hasHindi = /[\u0900-\u097F]/.test(text) || /\b(haan|ji|kya|kaise|aap|karo|batao|theek|nahi|bilkul|hai)\b/i.test(text);
   const accent = hasHindi
     ? 'Speak in authentic natural Indian Hinglish/Hindi cadence.'
     : 'Speak in sharp, warm natural Indian English cadence.';
   const pace =
-    rate < 0.92
-      ? 'Unhurried, smooth continuous flow.'
-      : rate > 1.15
-      ? 'Energetic, smooth continuous flow.'
+    adjustedRate < 0.92
+      ? 'Unhurried, gentle, smooth continuous flow.'
+      : adjustedRate > 1.12
+      ? 'Energetic, lively, smooth continuous flow.'
       : 'Speak smoothly as one continuous, fluent response without awkward pauses between sentences.';
-  return `${base}. ${accent} ${pace}`;
+  return [base, cue, accent, pace].filter(Boolean).join(' ');
 }
 
 async function handleChatStream(request: Request, env: CfEnv): Promise<Response> {
@@ -863,6 +1108,17 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
         let modelUsed = ctx.modelCascade[0];
         let fullText = '';
         let heardTranscript = '';
+        let detectedMood: WorkerMood = ctx.initialPlutoMood;
+        let emittedMood = false;
+        const emitMood = (nextMood: WorkerMood) => {
+          if (!nextMood || (emittedMood && nextMood === detectedMood)) return;
+          detectedMood = nextMood;
+          emittedMood = true;
+          send({ emotion: detectedMood });
+        };
+        if (!ctx.hasInlineAudio && detectedMood !== 'neutral') {
+          emitMood(detectedMood);
+        }
         let headerParsed = !ctx.hasInlineAudio;
         let headerBuf = '';
         let isSilent = false;
@@ -950,9 +1206,13 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
 
             const emitDelta = (text: string) => {
               if (!text) return;
+              const parsedMood = parseWorkerMoodTag(text);
+              if (parsedMood.mood) emitMood(parsedMood.mood);
+              const cleaned = parsedMood.cleaned;
+              if (!cleaned) return;
               if (ttftMs === null) ttftMs = Date.now() - startedAt;
-              fullText += text;
-              send({ delta: text });
+              fullText += cleaned;
+              send({ delta: cleaned });
             };
 
             const handleHeardCandidate = (heard: string, rest: string) => {
@@ -988,9 +1248,10 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
             };
 
             while (true) {
+              const hasVisibleProgress = fullText.trim().length > 0 || actions.length > 0;
               const { done, value } = await withTimeout(
                 reader.read(),
-                seenAnySseChunk ? 14000 : openTimeoutMs,
+                hasVisibleProgress ? 14000 : openTimeoutMs,
                 `${model} chunk`
               );
               if (done) break;
@@ -1046,7 +1307,10 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
                     break;
                   } else if (headerBuf.includes('\n')) {
                     const nl = headerBuf.indexOf('\n');
-                    const first = headerBuf.slice(0, nl).trim();
+                    const rawFirst = headerBuf.slice(0, nl).trim();
+                    const moodFromFirst = parseWorkerMoodTag(rawFirst);
+                    if (moodFromFirst.mood) emitMood(moodFromFirst.mood);
+                    const first = moodFromFirst.cleaned.trim();
                     const rest = headerBuf.slice(nl + 1).replace(/^\s+/, '');
                     if (first && isSilentMarkerText(first)) {
                       isSilent = true;
@@ -1054,6 +1318,10 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
                       const m = first.match(/^\[HEARD:\s*(.+?)\](?:\s*([\s\S]*))?$/i);
                       if (m?.[1]) {
                         const inlineRest = [m[2] || '', rest].filter(Boolean).join(' ').trim();
+                        if (!moodFromFirst.mood) {
+                          const inferred = mapWorkerUserEmotionToMood(detectWorkerUserEmotion(m[1].trim()));
+                          if (inferred !== 'neutral') emitMood(inferred);
+                        }
                         handleHeardCandidate(m[1].trim(), inlineRest);
                       } else {
                         emitDelta(headerBuf);
@@ -1114,7 +1382,7 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
                 : 504;
             markWorkerModelCooldown(model, status);
             if (fullText.trim() || actions.length > 0) {
-              throw modelErr;
+              break;
             }
             if (!groundingStripped && status === 504) {
               groundingStripped = true;
@@ -1134,15 +1402,21 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
         } else if (isSilent) {
           send({ done: true, silent: true, reply: '', actions: [], sources: [], modelUsed, latencyMs: Date.now() - startedAt });
         } else {
+          const verifiedActions = filterWorkerActions(actions, heardTranscript || ctx.message);
           const finalReply = sanitizeForbiddenUserWords(
-            fullText.trim() || (actions.length > 0 ? 'Done — saved and updated.' : 'Got it. Could you share a bit more detail?'),
+            parseWorkerMoodTag(fullText).cleaned.trim() || (verifiedActions.length > 0 ? 'Done — saved and updated.' : 'Got it. Could you share a bit more detail?'),
             ctx.bannedWords
           );
+          if (detectedMood === 'neutral') {
+            const tm = heardTranscript ? mapWorkerUserEmotionToMood(detectWorkerUserEmotion(heardTranscript)) : 'neutral';
+            detectedMood = tm !== 'neutral' ? tm : inferWorkerMoodFromReply(finalReply);
+          }
           send({
             done: true,
             reply: finalReply,
+            emotion: detectedMood,
             ...(heardTranscript ? { transcript: heardTranscript } : {}),
-            actions,
+            actions: verifiedActions,
             sources,
             modelUsed,
             latencyMs: Date.now() - startedAt,
@@ -1234,9 +1508,10 @@ async function handleChat(request: Request, env: CfEnv): Promise<Response> {
       }>;
     };
     const parts = data.candidates?.[0]?.content?.parts || [];
-    const actions = parts
+    const rawActions = parts
       .filter((p) => p.functionCall?.name)
       .map((p) => ({ tool: p.functionCall!.name!, args: p.functionCall!.args || {} }));
+    const actions = filterWorkerActions(rawActions, ctx.message);
     const sources: Array<{ title: string; uri: string }> = [];
     const seenUris = new Set<string>();
     for (const gc of data.candidates?.[0]?.groundingMetadata?.groundingChunks || []) {
@@ -1247,11 +1522,15 @@ async function handleChat(request: Request, env: CfEnv): Promise<Response> {
       }
     }
     const rawReply = parts.map((p) => p.text || '').join('').trim();
+    const parsedMood = parseWorkerMoodTag(rawReply);
     const reply = sanitizeForbiddenUserWords(
-      rawReply || (actions.length > 0 ? 'Done — updated across your workspace.' : 'Got it.'),
+      parsedMood.cleaned.trim() || (actions.length > 0 ? 'Done — updated across your workspace.' : 'Got it.'),
       ctx.bannedWords
     );
-    return jsonResponse({ reply, actions, sources, modelUsed: model });
+    const emotion: WorkerMood =
+      parsedMood.mood ||
+      (ctx.initialPlutoMood !== 'neutral' ? ctx.initialPlutoMood : inferWorkerMoodFromReply(reply));
+    return jsonResponse({ reply, emotion, actions, sources, modelUsed: model });
   }
   return jsonResponse({ error: 'All Gemini models are currently busy.' }, 503);
 }
@@ -1266,12 +1545,13 @@ async function handleTtsStream(request: Request, env: CfEnv): Promise<Response> 
     voiceName?: string;
     voiceStyle?: string;
     voiceRate?: number;
+    emotion?: string;
   };
   const cleanText = formatTextForSpeech(String(body.text || ''));
   if (!cleanText) return jsonResponse({ error: 'No speakable text provided.' }, 400);
   const allowed = ['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr'];
   const voiceName = allowed.includes(String(body.voiceName || '')) ? String(body.voiceName) : 'Charon';
-  const style = buildVoiceDirection(String(body.voiceStyle || ''), cleanText, Number(body.voiceRate || 1));
+  const style = buildVoiceDirection(String(body.voiceStyle || ''), cleanText, Number(body.voiceRate || 1), body.emotion);
 
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
@@ -1346,12 +1626,13 @@ async function handleTts(request: Request, env: CfEnv): Promise<Response> {
     voiceName?: string;
     voiceStyle?: string;
     voiceRate?: number;
+    emotion?: string;
   };
   const cleanText = formatTextForSpeech(String(body.text || ''));
   if (!cleanText) return jsonResponse({ error: 'No speakable text provided.' }, 400);
   const allowed = ['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr'];
   const voiceName = allowed.includes(String(body.voiceName || '')) ? String(body.voiceName) : 'Charon';
-  const style = buildVoiceDirection(String(body.voiceStyle || ''), cleanText, Number(body.voiceRate || 1));
+  const style = buildVoiceDirection(String(body.voiceStyle || ''), cleanText, Number(body.voiceRate || 1), body.emotion);
 
   const url = `${GEMINI_BASE}/models/${encodeURIComponent(TTS_MODEL)}:generateContent?key=${encodeURIComponent(apiKey)}`;
   const upstream = await fetch(url, {
@@ -1506,7 +1787,7 @@ function handleLiveWebSocket(request: Request, env: CfEnv): Response {
               systemInstruction: {
                 parts: [
                   {
-                    text: `You are PLUTO, ${operatorName}'s warm, sharp close friend in a live voice session. STRICT TOPIC LOCK: focus only on the user's latest topic. Speak smoothly in one continuous turn. Proactively call save_memory when lasting facts or style rules come up. ${policy}${liveSpeakerText}${standingText}`,
+                    text: `You are PLUTO, ${operatorName}'s warm, sharp close friend in a live voice session. STRICT TOPIC LOCK: focus only on the user's latest topic. Speak smoothly in one continuous turn. Proactively call save_memory when lasting facts or style rules come up. NEVER call dispatch_computer_command (especially not for WhatsApp, calls, SMS, email, or opening apps) unless the user EXPLICITLY asked for that exact app or action right now. ${policy}${liveSpeakerText}${standingText}`,
                   },
                 ],
               },

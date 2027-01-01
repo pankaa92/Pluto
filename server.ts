@@ -18,9 +18,21 @@ import {
 } from '@google/genai';
 import {
   extractBrowserLaunchLink,
+  hasExplicitDeviceActionIntent,
   isBasicSafeCommand,
   isStopVoiceIntent,
 } from './src/lib/commandPolicy';
+import {
+  EMOTION_PROFILES,
+  buildEmotionVoiceDirection,
+  detectUserEmotion,
+  getEmotionGuidanceLine,
+  inferEmotionFromReply,
+  isPlutoEmotion,
+  mapUserEmotionToPlutoMood,
+  parseMoodTag,
+  type PlutoEmotion,
+} from './src/lib/emotionEngine';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -246,7 +258,7 @@ const jarvisFunctionDeclarations: FunctionDeclaration[] = [
   {
     name: 'dispatch_computer_command',
     description:
-      'Request an authorized desktop, browser, or mobile action (e.g., placing a phone call with tel:, sending SMS or WhatsApp message, opening Maps directions, composing email, launching Apple Shortcuts, opening a website/search, or running laptop commands).',
+      'ONLY call when the user EXPLICITLY asks in their LATEST message to open/launch an app or website, search the web, place a phone call, send a WhatsApp/SMS/email, get Maps directions, run a shortcut, or execute a device command. NEVER call during casual conversation, greetings, or coding/learning questions.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -548,64 +560,7 @@ function detectTurnSignals(
     .map((h) => (h.content || '').toLowerCase())
     .join(' ')}`;
 
-  let emotion: TurnSignals['emotion'] = 'neutral';
-  if (
-    /\b(frustrat|annoy|broken|not working|doesn't work|does not work|don't like|hate|stuck|failed|failing|again|ugh|wtf|bekar|pareshan|chal nahi|dimag kharab)\b/i.test(
-      lower
-    )
-  ) {
-    emotion = 'frustrated';
-  } else if (
-    /\b(exhausted|sleepy|burnt out|burnout|drained|neend|thak gaya|thak gayi|thaka hua)\b/i.test(
-      lower
-    )
-  ) {
-    emotion = 'tired';
-  } else if (
-    /\b(lonely|alone|mood off|feeling low|down today|demotivated|mann nahi|akela|udas)\b/i.test(
-      lower
-    )
-  ) {
-    emotion = 'low';
-  } else if (
-    /\b(stressed|overwhelmed|too much|deadline|panic|tired|tension|pressure)\b/i.test(
-      lower
-    )
-  ) {
-    emotion = 'stressed';
-  } else if (
-    /\b(confused|don't understand|dont understand|didn't get|lost|unclear|explain simply|samajh nahi|kaise hota|matlab kya)\b/i.test(
-      lower
-    )
-  ) {
-    emotion = 'confused';
-  } else if (
-    /\b(disappointed|sad|upset|let down|didn't expect|unfortunately|bura laga|afsos)\b/i.test(
-      lower
-    )
-  ) {
-    emotion = 'disappointed';
-  } else if (
-    /\b(thank you|thanks|thx|shukriya|dhanyavaad|appreciate|you're the best|you are the best|love you)\b/i.test(
-      lower
-    )
-  ) {
-    emotion = 'grateful';
-  } else if (
-    /\b(haha|hehe|lol|lmao|rofl|joking|just kidding|jk|funny|sarcasm|roast|bored|mazak)\b/i.test(
-      lower
-    )
-  ) {
-    emotion = 'humorous';
-  } else if (
-    /\b(awesome|amazing|excited|great news|finally worked|love it|fantastic|yay|maza aa gaya|badhiya|shandaar|superb|hyped)\b/i.test(
-      lower
-    )
-  ) {
-    emotion = 'excited';
-  } else if (/\b(curious|wonder|why does|what if|interesting)\b/i.test(lower)) {
-    emotion = 'curious';
-  }
+  const emotion: TurnSignals['emotion'] = detectUserEmotion(lower);
 
   const isFollowUpOrIncomplete =
     (history.length > 0 && wordCount <= 8) ||
@@ -1025,7 +980,8 @@ function containsSensitiveCredential(text: string): boolean {
 function filterToolActions(
   rawActions: ActionPayload[],
   settings: Record<string, unknown>,
-  signals: TurnSignals
+  signals: TurnSignals,
+  userText = ''
 ): ActionPayload[] {
   const memoryEnabled = settings.memoryEnabled !== false;
   const memoryAutoCapture = settings.memoryAutoCapture !== false;
@@ -1044,6 +1000,13 @@ function filterToolActions(
         const actionType = String(act.args?.action || '').toLowerCase();
         const newContent = String(act.args?.newContent || '');
         if (actionType === 'update' && (!newContent.trim() || containsSensitiveCredential(newContent))) {
+          return false;
+        }
+      } else if (act.tool === 'dispatch_computer_command') {
+        const appName = String(act.args?.appName || '');
+        const command = String(act.args?.command || '');
+        const summary = String(act.args?.reason || act.args?.summary || '');
+        if (!hasExplicitDeviceActionIntent(userText, appName, command, summary)) {
           return false;
         }
       }
@@ -1702,19 +1665,7 @@ function buildJarvisContext(body: Record<string, unknown>) {
           .join(' | ')
       : 'None';
 
-  const emotionGuidanceMap: Record<TurnSignals['emotion'], string> = {
-    frustrated: 'User sounds frustrated: stay calm like a solid friend, acknowledge briefly, jump straight to fixing it.',
-    stressed: 'User feels stressed: take pressure off, simplify to one clear next win.',
-    tired: 'User sounds tired: keep it light, reassuring, low-effort.',
-    low: 'User feels low: be genuinely warm, present, and unhurried—no toxic positivity.',
-    confused: 'User is confused: drop jargon, explain simply with an everyday example.',
-    disappointed: 'User is disappointed: be honest, no fake apologies, offer a practical Plan B.',
-    grateful: 'User is appreciative: reply warmly and casually like a close friend.',
-    excited: 'User is excited: match that good energy naturally.',
-    humorous: 'User is joking/playful: catch the vibe and banter back lightly.',
-    curious: 'User is curious: give a crisp, insightful answer with a smart angle.',
-    neutral: 'Relaxed everyday conversation.',
-  };
+  const emotionGuidanceLine = getEmotionGuidanceLine(signals.emotion);
 
   const languageMode = String(settings.languageMode || 'hinglish_auto');
   const languagePolicy = buildLanguagePolicy(languageMode);
@@ -1819,7 +1770,7 @@ VOICE & PERSONALITY:
 - STRICT TOPIC & ANTI-HALLUCINATION RULE: Respond ONLY to what the speaker ACTUALLY said in the active turn. NEVER say "thank you bolne ki kya zaroorat hai", "no need to thank me", or react to gratitude unless the user unmistakably expressed thanks for a completed answer. Never drift onto unrelated filler topics.
 - ${detailRule}
 - ${followUpRule}
-- Tone: ${emotionGuidanceMap[signals.emotion]}
+- Tone & Emotional Intelligence: ${emotionGuidanceLine} Express natural human warmth, empathy, curiosity, playful humor, or encouragement genuinely through word choice and rhythm—never stiff, robotic, or overly dramatic (and never claim biological feelings).
 
 LANGUAGE:
 - ${languagePolicy}
@@ -1829,10 +1780,10 @@ RULES:
 - ${proactiveRules}
 - ${
     desktopAgentOnline
-      ? `CONNECTED LOCAL LAPTOP AGENT IS ONLINE (${desktopAgentOs || 'desktop'}). Basic browser opening, web/site search, and auto-allowed laptop app launches execute IMMEDIATELY via dispatch_computer_command. For mouse/keyboard control (click, move, type, hotkey, scroll), call desktop_gui_action — it ALWAYS pauses for explicit user approval (and supports global Esc×2 kill switch & mouse-movement takeover). To point out a button or region visually without clicking, call highlight_screen_region (safe click-through overlay). For mobile actions, pass targetPlatform="mobile".`
-      : `Basic browser opening, site/web search, AND mobile 1-tap actions (Phone call with phone number, SMS, WhatsApp message, Email, Maps directions, Apple Shortcuts) do NOT require user approval — run dispatch_computer_command directly with targetPlatform="mobile" for phone/WhatsApp/SMS/directions/shortcut requests (include any known phone number or email from Personal Memory in command). Because browsers/PWAs require a direct user tap for security, never claim a call/message/tab already started in the background; tell the user the 1-tap launch button is ready right below. For desktop mouse/keyboard control, call desktop_gui_action (always asks user approval first), or highlight_screen_region to visually point out an area. Only sensitive/terminal/system/non-auto actions require user approval.`
+      ? `CONNECTED LOCAL LAPTOP AGENT IS ONLINE (${desktopAgentOs || 'desktop'}). Only when the user EXPLICITLY asks to open a website/app or run a laptop command in their latest message, call dispatch_computer_command. For mouse/keyboard control (click, move, type, hotkey, scroll), call desktop_gui_action — it ALWAYS pauses for explicit user approval (and supports global Esc×2 kill switch & mouse-movement takeover). To point out a button or region visually without clicking, call highlight_screen_region (safe click-through overlay). For mobile actions, pass targetPlatform="mobile".`
+      : `ONLY when the user EXPLICITLY asks in their LATEST message to open/launch an app or website, search the web, call someone, send a message/email, get directions, or run a shortcut, call dispatch_computer_command (with targetPlatform="mobile" for mobile 1-tap links; include known phone/email from Personal Memory). Never claim a call/message/tab already started in the background; tell the user the 1-tap launch button is ready right below. For desktop mouse/keyboard control, call desktop_gui_action (always asks user approval first), or highlight_screen_region to visually point out an area. Only sensitive/terminal/system/non-auto actions require user approval.`
   }
-${approvalRule ? `- ${approvalRule}\n` : ''}- Use tools only when genuinely needed (tasks, smart home, computer commands, memory).
+${approvalRule ? `- ${approvalRule}\n` : ''}- STRICT TOOL RESTRAINT: NEVER call dispatch_computer_command (especially NOT for WhatsApp, calls, SMS, email, or opening apps) unless the user EXPLICITLY asked for that exact app or action in their LATEST message. When in doubt, answer conversationally without calling any device/app tool.
 
 CONTEXT:
 ${contextLines}`;
@@ -1860,7 +1811,7 @@ ${contextLines}`;
     currentParts.push({
       text: message.trim()
         ? message
-        : 'Listen ONLY to the attached audio clip (ignore earlier chat history when deciding if anyone spoke). If this audio clip is silent, blank, hum, static, breathing, fans, distant TV/chatter, mouse clicks, desk thuds, or keyboard typing with no clear direct spoken words inside the audio itself, output ONLY "[SILENT]" and nothing else (never output timestamps like "00:00", NEVER copy or repeat earlier messages from conversation history, and NEVER hallucinate polite filler like "Thank you", "Thanks for watching", "Dhanyavaad", "Shukriya", "Bye", or "Okay"). Otherwise, first write exactly one line "[HEARD: <short verbatim words spoken inside this audio clip>]" followed by a newline, and then immediately answer ONLY that exact spoken topic in a concise, natural friendly reply (if it switches topic from earlier turns, pivot 100% cleanly and do not mention earlier unrelated topics; use aap/tum in Hindi/Hinglish, never tu).',
+        : 'Listen ONLY to the attached audio clip (ignore earlier chat history when deciding if anyone spoke). If this audio clip is silent, blank, hum, static, breathing, fans, distant TV/chatter, mouse clicks, desk thuds, or keyboard typing with no clear direct spoken words inside the audio itself, output ONLY "[SILENT]" and nothing else (never output timestamps like "00:00", NEVER copy or repeat earlier messages from conversation history, and NEVER hallucinate polite filler like "Thank you", "Thanks for watching", "Dhanyavaad", "Shukriya", "Bye", or "Okay"). Otherwise, listen to BOTH the words AND the speaker\'s vocal tone (sighing, tiredness, frustration, sadness, stress, warmth, laughter, excitement), then write exactly one line "[HEARD: <short verbatim words spoken inside this audio clip>] [MOOD: <one of: neutral, warm, excited, playful, empathetic, comforting, calm, focused, proud, curious>]" followed by a newline, and immediately answer ONLY that exact spoken topic matching that emotional mood genuinely (if it switches topic from earlier turns, pivot 100% cleanly; use aap/tum in Hindi/Hinglish, never tu).',
     });
   } else {
     currentParts.push({ text: message });
@@ -2712,10 +2663,21 @@ async function startServer() {
       const functionCalls = response1.functionCalls;
       const previousContent = response1.candidates?.[0]?.content;
 
-      if (functionCalls && functionCalls.length > 0 && previousContent) {
+      const verifiedFunctionCalls = (functionCalls || []).filter((fc) => {
+        if (fc.name !== 'dispatch_computer_command') return true;
+        const fcArgs = (fc.args ?? {}) as Record<string, unknown>;
+        return hasExplicitDeviceActionIntent(
+          ctx.message,
+          String(fcArgs.appName || ''),
+          String(fcArgs.command || ''),
+          String(fcArgs.reason || fcArgs.summary || '')
+        );
+      });
+
+      if (verifiedFunctionCalls.length > 0 && previousContent) {
         let needsApprovalPrompt = false;
         let hasBrowserLinkReady = false;
-        const functionResponseParts = functionCalls.map((fc) => {
+        const functionResponseParts = verifiedFunctionCalls.map((fc) => {
           const args = (fc.args ?? {}) as Record<string, unknown>;
           rawActions.push({
             tool: fc.name ?? 'unknown',
@@ -2819,7 +2781,7 @@ async function startServer() {
         }
       }
 
-      const actions = filterToolActions(rawActions, ctx.settings, ctx.signals);
+      const actions = filterToolActions(rawActions, ctx.settings, ctx.signals, ctx.message);
 
       if (!finalReply) {
         finalReply =
@@ -2831,8 +2793,17 @@ async function startServer() {
 
       const tokenUsage = extractUsageMetadata(response1, ctx.estimatedSavedTokens);
 
+      const parsedChatMood = parseMoodTag(finalReply);
+      finalReply = parsedChatMood.cleaned.trim();
+      const resolvedChatEmotion: PlutoEmotion =
+        parsedChatMood.mood ||
+        mapUserEmotionToPlutoMood(ctx.signals.emotion) !== 'neutral'
+          ? parsedChatMood.mood || mapUserEmotionToPlutoMood(ctx.signals.emotion)
+          : inferEmotionFromReply(finalReply);
+
       res.json({
         reply: finalReply,
+        emotion: resolvedChatEmotion,
         actions,
         sources: Array.from(sourcesMap.values()).slice(0, 8),
         modelUsed: activeModel,
@@ -2971,6 +2942,19 @@ async function startServer() {
       let firstTokenAt: number | null = null;
       let streamedText = '';
       let heardTranscript = '';
+      let detectedMood: PlutoEmotion = mapUserEmotionToPlutoMood(ctx.signals.emotion);
+      let emittedEmotion = false;
+      const emitEmotionOnceOrChanged = (nextMood: PlutoEmotion) => {
+        if (!nextMood || (emittedEmotion && nextMood === detectedMood)) return;
+        detectedMood = nextMood;
+        emittedEmotion = true;
+        if (!closed) {
+          res.write(`data: ${JSON.stringify({ emotion: detectedMood })}\n\n`);
+        }
+      };
+      if (!ctx.hasInlineAudio && detectedMood !== 'neutral') {
+        emitEmotionOnceOrChanged(detectedMood);
+      }
       const rawActions: ActionPayload[] = [];
       const sourcesMap = new Map<string, { title: string; uri: string }>();
       const collectedFunctionCalls: Array<{
@@ -3140,9 +3124,15 @@ async function startServer() {
 
         const emitDelta = (textChunk: string) => {
           if (!textChunk || isSilentAudio) return;
+          const parsedMood = parseMoodTag(textChunk);
+          if (parsedMood.mood) {
+            emitEmotionOnceOrChanged(parsedMood.mood);
+          }
+          const cleanChunk = parsedMood.cleaned;
+          if (!cleanChunk) return;
           if (firstTokenAt === null) firstTokenAt = Date.now();
-          streamedText += textChunk;
-          res.write(`data: ${JSON.stringify({ delta: textChunk })}\n\n`);
+          streamedText += cleanChunk;
+          res.write(`data: ${JSON.stringify({ delta: cleanChunk })}\n\n`);
         };
 
         const stream1 = await withChunkTimeout(
@@ -3157,9 +3147,11 @@ async function startServer() {
         const iterator1 = stream1[Symbol.asyncIterator]();
         let seenAnyChunk = false;
         while (true) {
+          const hasVisibleProgress =
+            streamedText.length > 0 || collectedFunctionCalls.length > 0;
           const nextStep = await withChunkTimeout(
             iterator1.next(),
-            seenAnyChunk ? 18000 : openTimeoutMs,
+            hasVisibleProgress ? 12000 : openTimeoutMs,
             `${mdl} stream chunk`
           );
           if (nextStep.done) break;
@@ -3201,15 +3193,19 @@ async function startServer() {
                 headerBuffer = '';
               } else if (headerBuffer.includes('\n')) {
                 const nlIdx = headerBuffer.indexOf('\n');
-                const firstLine = headerBuffer.slice(0, nlIdx).trim();
+                const rawFirstLine = headerBuffer.slice(0, nlIdx).trim();
+                const moodFromFirst = parseMoodTag(rawFirstLine);
+                if (moodFromFirst.mood) emitEmotionOnceOrChanged(moodFromFirst.mood);
+                const firstLine = moodFromFirst.cleaned.trim();
                 const rest = headerBuffer.slice(nlIdx + 1).replace(/^\s+/, '');
                 if (isSilentMarkerText(firstLine)) {
                   isSilentAudio = true;
                   headerParsed = true;
                 } else {
-                  const match = firstLine.match(/^\[HEARD:\s*(.+?)\]$/i);
+                  const match = firstLine.match(/^\[HEARD:\s*(.+?)\](?:\s*([\s\S]*))?$/i);
                   if (match && match[1]) {
                     const candidate = match[1].trim();
+                    const inlineTail = [match[2] || '', rest].filter(Boolean).join(' ').trim();
                     if (
                       isSilentMarkerText(candidate) ||
                       /^(click|clicks|static)$/i.test(candidate) ||
@@ -3226,8 +3222,12 @@ async function startServer() {
                     } else {
                       heardTranscript = candidate;
                       res.write(`data: ${JSON.stringify({ transcript: heardTranscript })}\n\n`);
+                      if (!moodFromFirst.mood) {
+                        const inferred = mapUserEmotionToPlutoMood(detectUserEmotion(candidate));
+                        if (inferred !== 'neutral') emitEmotionOnceOrChanged(inferred);
+                      }
                       headerParsed = true;
-                      if (rest && !isSilentMarkerText(rest)) emitDelta(rest);
+                      if (inlineTail && !isSilentMarkerText(inlineTail)) emitDelta(inlineTail);
                     }
                   } else {
                     headerParsed = true;
@@ -3255,7 +3255,9 @@ async function startServer() {
         }
 
         if (!closed && !headerParsed && headerBuffer.length > 0) {
-          const trimmedHeader = headerBuffer.trim();
+          const moodFromHeader = parseMoodTag(headerBuffer.trim());
+          if (moodFromHeader.mood) emitEmotionOnceOrChanged(moodFromHeader.mood);
+          const trimmedHeader = moodFromHeader.cleaned.trim();
           if (isSilentMarkerText(trimmedHeader)) {
             isSilentAudio = true;
           } else {
@@ -3277,6 +3279,10 @@ async function startServer() {
                 if (candidate) {
                   heardTranscript = candidate;
                   res.write(`data: ${JSON.stringify({ transcript: heardTranscript })}\n\n`);
+                  if (!moodFromHeader.mood) {
+                    const inferred = mapUserEmotionToPlutoMood(detectUserEmotion(candidate));
+                    if (inferred !== 'neutral') emitEmotionOnceOrChanged(inferred);
+                  }
                 }
                 const rest = (match[2] || '').trimStart();
                 if (rest && !isSilentMarkerText(rest)) emitDelta(rest);
@@ -3365,7 +3371,7 @@ async function startServer() {
         let groundingStripped = !ctx.useGrounding;
 
         for (let i = 0; i < cascade.length && !closed; i++) {
-          if (Date.now() - startedAt > 21000 && i > 0) break;
+          if (Date.now() - startedAt > 24000 && i > 0) break;
           const candidateModel = cascade[i];
           const thinkingLvl = getThinkingLevelForModel(
             candidateModel,
@@ -3380,7 +3386,7 @@ async function startServer() {
           try {
             activeModel = candidateModel;
             const firstChunkBudgetMs =
-              i === 0 ? (ctx.useGrounding || ctx.hasInlineAudio || ctx.hasImage ? 4600 : 3400) : 3800;
+              i === 0 ? (ctx.useGrounding || ctx.hasInlineAudio || ctx.hasImage ? 4800 : 3800) : 4200;
             await runStreamPass1(candidateModel, candidateCfg, firstChunkBudgetMs);
             recovered = true;
             break;
@@ -3390,6 +3396,10 @@ async function startServer() {
             markModelCooldown(candidateModel, lastStatus);
 
             if (streamedText.length > 0 || collectedFunctionCalls.length > 0) {
+              if (isRecoverableStreamErr(lastStatus)) {
+                recovered = true;
+                break;
+              }
               throw err;
             }
             if (!isRecoverableStreamErr(lastStatus)) {
@@ -3400,7 +3410,7 @@ async function startServer() {
             if (!groundingStripped) {
               await enrichContentsWithFetchedUrls();
               groundingStripped = true;
-              if (lastStatus !== 429 && Date.now() - startedAt < 11000) {
+              if (lastStatus !== 429 && Date.now() - startedAt < 12000) {
                 try {
                   await runStreamPass1(
                     candidateModel,
@@ -3414,6 +3424,10 @@ async function startServer() {
                   lastStatus = getErrorStatus(stripErr);
                   markModelCooldown(candidateModel, lastStatus);
                   if (streamedText.length > 0 || collectedFunctionCalls.length > 0) {
+                    if (isRecoverableStreamErr(lastStatus)) {
+                      recovered = true;
+                      break;
+                    }
                     throw stripErr;
                   }
                   if (!isRecoverableStreamErr(lastStatus)) {
@@ -3491,11 +3505,23 @@ async function startServer() {
 
       let finalReply = streamedText.trim();
 
-      if (collectedFunctionCalls.length > 0) {
+      const activeUtterance = (heardTranscript || ctx.message || '').trim();
+      const verifiedCollectedCalls = collectedFunctionCalls.filter((fc) => {
+        if (fc.name !== 'dispatch_computer_command') return true;
+        const fcArgs = fc.args ?? {};
+        return hasExplicitDeviceActionIntent(
+          activeUtterance,
+          String(fcArgs.appName || ''),
+          String(fcArgs.command || ''),
+          String(fcArgs.reason || fcArgs.summary || '')
+        );
+      });
+
+      if (verifiedCollectedCalls.length > 0) {
         let needsApprovalPrompt = false;
         let hasBrowserLinkReady = false;
         let executedOnLaptop = false;
-        const functionResponseParts = collectedFunctionCalls.map((fc) => {
+        const functionResponseParts = verifiedCollectedCalls.map((fc) => {
           const args = fc.args ?? {};
           rawActions.push({
             tool: fc.name ?? 'unknown',
@@ -3638,7 +3664,7 @@ async function startServer() {
       clearKeepalive();
       if (closed) return;
 
-      const actions = filterToolActions(rawActions, ctx.settings, ctx.signals);
+      const actions = filterToolActions(rawActions, ctx.settings, ctx.signals, activeUtterance);
 
       if (!finalReply) {
         finalReply =
@@ -3647,7 +3673,13 @@ async function startServer() {
             : 'Got it. Could you share a bit more detail?';
         res.write(`data: ${JSON.stringify({ delta: finalReply })}\n\n`);
       }
-      finalReply = sanitizeForbiddenUserWords(finalReply, ctx.bannedWords);
+      finalReply = sanitizeForbiddenUserWords(parseMoodTag(finalReply).cleaned, ctx.bannedWords);
+      if (detectedMood === 'neutral') {
+        const textMood = heardTranscript
+          ? mapUserEmotionToPlutoMood(detectUserEmotion(heardTranscript))
+          : 'neutral';
+        detectedMood = textMood !== 'neutral' ? textMood : inferEmotionFromReply(finalReply);
+      }
 
       const latencyMs = Date.now() - startedAt;
       const ttftMs = firstTokenAt !== null ? firstTokenAt - startedAt : latencyMs;
@@ -3656,6 +3688,7 @@ async function startServer() {
         `data: ${JSON.stringify({
           done: true,
           reply: finalReply,
+          emotion: detectedMood,
           ...(degradedReply ? { degraded: true } : {}),
           ...(heardTranscript ? { transcript: heardTranscript } : {}),
           actions,
@@ -3960,12 +3993,23 @@ Return JSON with this exact schema:
   let ttsCooldownUntil = 0;
   const TTS_COOLDOWN_MS = 60_000;
 
-  function buildIndianVoiceDirection(rawStyle: string, cleanText: string, rateNum: number): string {
+  function buildIndianVoiceDirection(
+    rawStyle: string,
+    cleanText: string,
+    rateNum: number,
+    rawEmotion?: unknown
+  ): string {
     const legacyDefault = 'Warm, natural, articulate AI assistant speaking smoothly in English and Hinglish';
     const baseStyle =
       !rawStyle || rawStyle.trim() === legacyDefault
         ? 'Warm, relaxed, expressive close Indian friend speaking smoothly with natural human warmth'
         : rawStyle.trim();
+
+    const emotion: PlutoEmotion = isPlutoEmotion(rawEmotion)
+      ? rawEmotion
+      : inferEmotionFromReply(cleanText);
+    const emotionCue = buildEmotionVoiceDirection(emotion);
+    const adjustedRate = rateNum * (EMOTION_PROFILES[emotion]?.rateScale || 1.0);
 
     const hasHindi =
       /[\u0900-\u097F]/.test(cleanText) ||
@@ -3978,13 +4022,13 @@ Return JSON with this exact schema:
       : 'Speak like a sharp, warm Indian friend in natural Indian English—expressive, relaxed, human cadence, never sounding like a stiff narrator or call-center bot.';
 
     const paceHint =
-      rateNum < 0.92
+      adjustedRate < 0.92
         ? 'Deliver at an unhurried, reassuring conversational pace as one smooth connected thought without awkward gaps between sentences.'
-        : rateNum > 1.15
+        : adjustedRate > 1.12
         ? 'Deliver at an energetic, lively friend-to-friend pace as one continuous flowing response with only tiny natural breath pauses.'
         : 'Speak smoothly as one continuous, fluent response with only brief natural breath pauses—never stop awkwardly between sentences.';
 
-    return `${baseStyle}. ${accentCue} ${paceHint}`;
+    return [baseStyle, emotionCue, accentCue, paceHint].filter(Boolean).join(' ');
   }
 
   app.post(['/api/pluto/tts', '/api/jarvis/tts'], async (req, res) => {
@@ -4007,6 +4051,7 @@ Return JSON with this exact schema:
         voiceName = 'Charon',
         voiceStyle = '',
         voiceRate = 1.0,
+        emotion,
       } = req.body ?? {};
 
       if (!text || typeof text !== 'string') {
@@ -4020,7 +4065,7 @@ Return JSON with this exact schema:
       const allowedVoices = ['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr'];
       const chosenVoice = allowedVoices.includes(voiceName) ? voiceName : 'Charon';
       const rateNum = typeof voiceRate === 'number' ? voiceRate : 1.0;
-      const directedStyle = buildIndianVoiceDirection(String(voiceStyle || ''), cleanText, rateNum);
+      const directedStyle = buildIndianVoiceDirection(String(voiceStyle || ''), cleanText, rateNum, emotion);
 
       const response = await withBackoff(() =>
         betaAi.models.generateContent({
@@ -4084,6 +4129,7 @@ Return JSON with this exact schema:
       voiceName = 'Charon',
       voiceStyle = '',
       voiceRate = 1.0,
+      emotion,
     } = req.body ?? {};
 
     if (!text || typeof text !== 'string') {
@@ -4097,7 +4143,7 @@ Return JSON with this exact schema:
     const allowedVoices = ['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr'];
     const chosenVoice = allowedVoices.includes(voiceName) ? voiceName : 'Charon';
     const rateNum = typeof voiceRate === 'number' ? voiceRate : 1.0;
-    const directedStyle = buildIndianVoiceDirection(String(voiceStyle || ''), cleanText, rateNum);
+    const directedStyle = buildIndianVoiceDirection(String(voiceStyle || ''), cleanText, rateNum, emotion);
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
@@ -4430,10 +4476,11 @@ Return JSON with this exact schema:
 - Proactively call save_memory whenever lasting personal facts (family, work, contacts, allergies, routines, goals) or style/wording preferences ("never use X", "always keep short") are shared.
 - ${languagePolicy}${liveSpeakerLine}${liveStandingBlock}
 - ${withScreen ? 'You are receiving live frames of the user’s shared screen. Inspect what is currently visible on their screen when answering, guide them clearly step by step, and never pretend to physically click buttons or open local apps on their computer.' : 'If the user shares a screen frame, inspect it directly and help clearly.'}
-- You can use tools (tasks, smart home, scenes, timers, memories) naturally when asked.
+- You can use tools (tasks, smart home, scenes, timers, memories) naturally when asked. NEVER call dispatch_computer_command (especially not for WhatsApp, calls, SMS, email, or opening apps) unless the speaker EXPLICITLY asked for that exact app or action right now.
 - Current Time: ${new Date().toLocaleString()}
 ${memSummary ? `- Key Memories: ${memSummary}\n` : ''}${openTasks ? `- Open Tasks: ${openTasks}\n` : ''}${smartSummary ? `- Smart Home: ${smartSummary}` : ''}`;
 
+        let latestLiveInputTranscript = '';
         try {
           let connectTimer: ReturnType<typeof setTimeout> | null = null;
           const connectedSession = await Promise.race([
@@ -4469,6 +4516,7 @@ ${memSummary ? `- Key Memories: ${memSummary}\n` : ''}${openTasks ? `- Open Task
                     sendWsJson({ type: 'interrupted' });
                   }
                   if (sc?.inputTranscription?.text) {
+                    latestLiveInputTranscript = `${latestLiveInputTranscript} ${sc.inputTranscription.text}`.trim().slice(-400);
                     sendWsJson({ type: 'inputTranscript', text: sc.inputTranscription.text });
                   }
                   if (sc?.outputTranscription?.text) {
@@ -4484,6 +4532,7 @@ ${memSummary ? `- Key Memories: ${memSummary}\n` : ''}${openTasks ? `- Open Task
                     }
                   }
                   if (sc?.turnComplete) {
+                    latestLiveInputTranscript = '';
                     sendWsJson({ type: 'turnComplete' });
                   }
                   const fcs = message.toolCall?.functionCalls;
@@ -4492,11 +4541,12 @@ ${memSummary ? `- Key Memories: ${memSummary}\n` : ''}${openTasks ? `- Open Task
                       tool: fc.name || 'unknown',
                       args: (fc.args ?? {}) as Record<string, unknown>,
                     }));
-                    const dummySignals = detectTurnSignals('', [], true, msg.smartDevices || []);
+                    const dummySignals = detectTurnSignals(latestLiveInputTranscript, [], true, msg.smartDevices || []);
                     const filtered = filterToolActions(
                       rawActions,
                       msg.settings || { memoryEnabled: true, memoryAutoCapture: true },
-                      dummySignals
+                      dummySignals,
+                      latestLiveInputTranscript
                     );
                     if (filtered.length > 0) {
                       sendWsJson({ type: 'action', actions: filtered });

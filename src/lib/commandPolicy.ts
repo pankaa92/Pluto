@@ -4,7 +4,7 @@ const SENSITIVE_OR_SYSTEM_PATTERN =
   /\b(rm\s+-|rmdir|del\s+|erase|format\s+[a-z]:|mkfs|dd\s+if=|sudo|su\s+|shutdown|reboot|poweroff|restart|kill|killall|pkill|chmod|chown|powershell|pwsh|terminal|bash|zsh|cmd\.exe|shell|script|eval|exec|registry|reg\s+add|reg\s+delete|drop\s+table|drop\s+database|truncate\s+table|uninstall|password|passcode|secret|api[_ ]?key|token|credential|payment|transfer|wire|bank|credit card|debit card|ssh\s+|scp\s+|docker\s+rm|systemctl|netsh|iptables)\b/i;
 
 const SAFE_BROWSER_APP_PATTERN =
-  /^(?:web\s*)?(?:browser|google\s*chrome|chrome|microsoft\s*edge|edge|firefox|mozilla\s*firefox|safari|brave|opera|arc|vivaldi|search|web|google|youtube|wikipedia|maps|github|phone|dialer|call|sms|messages|messaging|whatsapp|email|mail|directions|navigation|shortcuts|apple\s*shortcuts)$/i;
+  /^(?:web\s*)?(?:browser|google\s*chrome|chrome|microsoft\s*edge|edge|firefox|mozilla\s*firefox|safari|brave|opera|arc|vivaldi|search|web|google|youtube|wikipedia|maps|google\s*maps|github|phone|dialer|call|sms|messages|messaging|whatsapp|gmail|email|mail|directions|navigation|shortcuts|apple\s*shortcuts)(?:\s+(?:app|web|desktop|browser|mobile))?$/i;
 
 const SAFE_BROWSER_COMMAND_PATTERN =
   /\b(open\s+(?:the\s+)?(?:browser|web\s*browser|chrome|firefox|safari|edge|brave|google|youtube|wikipedia|github|maps|linkedin|reddit|stack\s*overflow|gmail|whatsapp|messages|phone|dialer|site|website|webpage|page|url|link|tab)|https?:\/\/\S+|tel:\S+|sms:\S+|mailto:\S+|shortcuts:\/\/\S+|(?:[a-z0-9-]+\.)+(?:com|org|net|io|dev|in|co|ai|edu|gov)\b|search\s+(?:for|on|the\s+web|google|youtube|wikipedia|maps|site|sites)|google\s+.+|browse\s+.+|visit\s+.+|go\s+to\s+.+|look\s*up\s+.+|find\s+(?:sites?|websites?|links?|pages?|directions?|nearest|places?)\b|(?:call|dial|ring)\s+.+|(?:sms|text|whatsapp)\s+.+|send\s+(?:an?\s+)?(?:sms|text|whatsapp|email|mail)\b.+|(?:email|mail)\s+[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}|(?:get\s+|show\s+|find\s+)?directions\s+to\s+.+|navigate\s+to\s+.+|route\s+to\s+.+|run\s+(?:the\s+)?shortcut\s+.+|open\s+shortcut\s+.+)\b/i;
@@ -55,6 +55,110 @@ const GUI_CONTROL_PATTERN =
 export function isGuiControlCommand(appName: string, command: string): boolean {
   const combined = `${appName} ${command}`.trim();
   return GUI_CONTROL_PATTERN.test(combined);
+}
+
+/**
+ * Verifies that the user's latest actual utterance (typed message or voice transcript)
+ * explicitly requests launching or acting on the target app/device command.
+ * Prevents hallucinated tool calls (especially WhatsApp/call/SMS approvals) during casual chat.
+ */
+export function hasExplicitDeviceActionIntent(
+  userText: string,
+  appName: string,
+  command: string,
+  summary = ''
+): boolean {
+  const utterance = userText.replace(/\[HEARD:\s*([^\]]*)\]/gi, '$1').trim();
+  if (!utterance) return false;
+
+  const target = `${appName} ${command} ${summary}`.toLowerCase();
+  const lower = utterance.toLowerCase();
+
+  // Explicit mention + action check for WhatsApp (most common hallucination target)
+  if (/\b(?:whatsapp|whats\s*app|watsapp|wa\.me)\b/i.test(target)) {
+    const mentionsWhatsApp =
+      /\b(?:whatsapp|whats\s*app|watsapp|wa\.me)\b|वॉट्सऐप|व्हाट्सएप|वाट्सएप/i.test(utterance);
+    if (!mentionsWhatsApp) return false;
+    // Block purely conceptual questions like "how does WhatsApp encryption work?"
+    const asksConceptual =
+      /^(?:how\s+(?:does|do|is|to\s+(?:build|code|clone))|what\s+is|why\s+(?:does|is)|explain|teach|compare|difference\s+between)\b/i.test(
+        lower
+      );
+    const hasActionVerb =
+      /\b(?:open|launch|start|send|msg|message|text|chat|call|ping|khol|kholo|khol\s*do|bhej|bhejo|bhej\s*do|karo|kar\s*do)\b|खोल|भेज/i.test(
+        utterance
+      );
+    return !asksConceptual || hasActionVerb;
+  }
+
+  // Phone call / dialer
+  if (
+    /^(?:phone|dialer|call)(?:\s+app)?$/i.test(appName.trim()) ||
+    /\btel:\S+/i.test(target) ||
+    /\b(?:place|make)\s+(?:a\s+)?(?:phone\s+)?call\b/i.test(target)
+  ) {
+    return /\b(?:call|dial|ring|phone\s+kar|call\s+kar|call\s+laga|bulao|milao)\b|कॉल|मिलाओ|फ़ोन\s*कर|फोन\s*कर/i.test(
+      utterance
+    );
+  }
+
+  // SMS / text message
+  if (
+    /^(?:sms|messages|messaging)(?:\s+app)?$/i.test(appName.trim()) ||
+    /\bsms:\S+/i.test(target) ||
+    /\bsend\s+(?:an?\s+)?sms\b/i.test(target)
+  ) {
+    return /\b(?:sms|text\s+(?:message|kar|him|her|to|\+?\d)|send\s+(?:a\s+|an\s+)?(?:sms|text|message)|message\s+bhej|msg\s+bhej|bhejo)\b|एसएमएस|मैसेज|भेज/i.test(
+      utterance
+    );
+  }
+
+  // Email / Gmail compose
+  if (
+    /^(?:email|mail|gmail)(?:\s+app)?$/i.test(appName.trim()) ||
+    /\bmailto:\S+/i.test(target) ||
+    /\bsend\s+(?:an?\s+)?(?:email|mail)\b/i.test(target)
+  ) {
+    return /\b(?:email|e-mail|gmail|mail\s+(?:kar|bhej|send|compose|open)|send\s+(?:an?\s+)?(?:email|mail)|open\s+(?:gmail|email|mail)|khol\s*(?:do)?\s*(?:gmail|mail))\b|ईमेल|मेल\s*भेज/i.test(
+      utterance
+    );
+  }
+
+  // Maps / directions
+  if (
+    /^(?:maps|google\s*maps|directions|navigation)(?:\s+app)?$/i.test(appName.trim()) ||
+    /\bmaps\.google\.com\b/i.test(target)
+  ) {
+    return /\b(?:maps?|directions?|navigate|navigation|route|rasta|nearest|near\s+me)\b|रास्ता|मैप/i.test(
+      utterance
+    );
+  }
+
+  // Apple Shortcuts
+  if (/\bshortcuts?:\/\//i.test(target) || /\bapple\s*shortcuts?\b/i.test(target)) {
+    return /\bshortcuts?\b/i.test(utterance);
+  }
+
+  // General browser/app/desktop command requires an explicit imperative launch/action verb or URL
+  const hasLaunchVerb =
+    /\b(?:open|launch|start|browse|visit|go\s+to|search(?:\s+for|\s+on|\s+the\s+web)?|google|play|close|shut|kill|restart|run\s+(?:the\s+|my\s+)?(?:command|app|script|terminal|diagnostics|shortcut)|execute|khol|kholo|khol\s*do|chalao|chala\s*do|band\s*kar|search\s+kar|laga\s*do|lagao)\b|खोल|खोलो|चलाओ|बंद\s*कर/i.test(
+      utterance
+    );
+  const hasExplicitUrl = /\bhttps?:\/\/\S+|\b[a-z0-9-]+\.(?:com|org|net|io|dev|in|co|ai)\b/i.test(
+    utterance
+  );
+  if (!hasLaunchVerb && !hasExplicitUrl) return false;
+
+  // Guard against learning/coding questions like "How do I run a python script?" or "What is open source?"
+  if (
+    /^(?:how\s+(?:do|can|to)|what\s+(?:is|are)|why\s+(?:is|does)|explain|teach\s+me|tell\s+me\s+how|write\s+(?:a|an|me)?\s*code|debug|fix\s+(?:this|my)\s+code|kaise\s+(?:run|open|karu|kare))\b/i.test(
+      lower
+    ) &&
+    !/\bplease\s+(?:open|launch|go\s+to|search|google|call|send)\b/i.test(lower)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /**

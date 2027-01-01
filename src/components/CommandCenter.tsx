@@ -34,6 +34,11 @@ import {
 import { JarvisCore } from './JarvisCore';
 import { isHindiOrHinglishText, pickIndianBrowserVoice } from '../lib/voiceUtils';
 import {
+  detectUserEmotion,
+  mapUserEmotionToPlutoMood,
+  type PlutoEmotion,
+} from '../lib/emotionEngine';
+import {
   compareVoiceprints,
   DEFAULT_VOICE_THRESHOLDS,
   extractIntroducedSpeaker,
@@ -115,10 +120,12 @@ interface CommandCenterProps {
       speakerProfile?: ActiveSpeakerInfo | null;
       onToken?: (partialText: string) => void;
       onTranscript?: (transcript: string) => void;
+      onEmotion?: (emotion: PlutoEmotion) => void;
       signal?: AbortSignal;
     }
   ) => Promise<{
     reply: string;
+    emotion?: PlutoEmotion;
     silent?: boolean;
     stopRequested?: boolean;
     actions?: ExecutedActionRecord[];
@@ -431,6 +438,23 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
   const [spokenStatus, setSpokenStatus] = useState<string | null>(null);
   const [liveTranscript, setLiveTranscript] = useState<string>('');
   const [streamingReply, setStreamingReply] = useState<string | null>(null);
+  const [plutoEmotion, setPlutoEmotion] = useState<PlutoEmotion>('neutral');
+  const plutoEmotionRef = useRef<PlutoEmotion>('neutral');
+  const moodDecayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const applyPlutoEmotion = (next: PlutoEmotion) => {
+    plutoEmotionRef.current = next;
+    setPlutoEmotion(next);
+    if (moodDecayTimerRef.current) {
+      clearTimeout(moodDecayTimerRef.current);
+      moodDecayTimerRef.current = null;
+    }
+    if (next !== 'neutral') {
+      moodDecayTimerRef.current = setTimeout(() => {
+        plutoEmotionRef.current = 'neutral';
+        setPlutoEmotion('neutral');
+      }, 45000);
+    }
+  };
   const [activeTimers, setActiveTimers] = useState<ActiveTimer[]>([]);
   const [showChatInterface, setShowChatInterface] = useState(false);
   const [pendingQuickAction, setPendingQuickAction] = useState<{
@@ -1871,7 +1895,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       }
     }
 
-    const cacheKey = `${settings.voiceName}|${cleanText}`;
+    const activeEmotion = plutoEmotionRef.current;
+    const cacheKey = `${settings.voiceName}|${activeEmotion}|${cleanText}`;
     const cachedPcmChunks = ttsPcmCacheRef.current.get(cacheKey);
     const controller = new AbortController();
     ttsAbortRef.current = controller;
@@ -1898,6 +1923,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             voiceName: settings.voiceName,
             voiceStyle: settings.voiceStyle,
             voiceRate,
+            emotion: activeEmotion,
           }),
           signal: controller.signal,
         });
@@ -2224,7 +2250,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       }
       if (Date.now() < ttsCooldownUntilRef.current) return { scheduled: false, complete: false };
 
-      const cacheKey = `${settings.voiceName}|${chunkText}`;
+      const chunkEmotion = plutoEmotionRef.current;
+      const cacheKey = `${settings.voiceName}|${chunkEmotion}|${chunkText}`;
       const cachedPcmChunks = ttsPcmCacheRef.current.get(cacheKey);
       const voiceRate = Math.min(1.5, Math.max(0.75, settings.voiceRate || 1.05));
 
@@ -2313,6 +2340,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             voiceName: settings.voiceName,
             voiceStyle: settings.voiceStyle,
             voiceRate,
+            emotion: chunkEmotion,
           }),
           signal: chunkAbort.signal,
         });
@@ -2426,7 +2454,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           return null;
         }
         if (Date.now() < ttsCooldownUntilRef.current) return null;
-        const cacheKey = `${settings.voiceName}|${chunkText}`;
+        const prefetchEmotion = plutoEmotionRef.current;
+        const cacheKey = `${settings.voiceName}|${prefetchEmotion}|${chunkText}`;
         const cached = ttsPcmCacheRef.current.get(cacheKey);
         if (cached) {
           recordQuotaUsage({ ttsCallsSaved: 1, cacheHits: 1 });
@@ -2451,6 +2480,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               voiceName: settings.voiceName,
               voiceStyle: settings.voiceStyle,
               voiceRate,
+              emotion: prefetchEmotion,
             }),
             signal: chunkAbort.signal,
           });
@@ -2763,15 +2793,26 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     try {
       const resolvedSpeaker =
         speakerOverride !== undefined ? speakerOverride : activeSpeakerRef.current;
+      const initialTypedMood = text.trim()
+        ? mapUserEmotionToPlutoMood(detectUserEmotion(text))
+        : 'neutral';
+      applyPlutoEmotion(initialTypedMood);
       const result = await onSendMessage(text, {
         ...imagePayload,
         ...(audioBase64 ? { audioBase64, audioMimeType } : {}),
         fromVoice,
         speakerProfile: resolvedSpeaker,
         signal: chatAbort.signal,
+        onEmotion: (mood) => {
+          applyPlutoEmotion(mood);
+        },
         onTranscript: (heard) => {
           setLiveTranscript(heard);
           tryEnrollPendingVoiceFromText(heard, lastAudioFingerprintRef.current);
+          if (plutoEmotionRef.current === 'neutral') {
+            const heardMood = mapUserEmotionToPlutoMood(detectUserEmotion(heard));
+            if (heardMood !== 'neutral') applyPlutoEmotion(heardMood);
+          }
         },
         onToken: (partial) => {
           latestStreamed = partial;
@@ -2779,6 +2820,9 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           flushCompletedSentences(partial);
         },
       });
+      if (result.emotion) {
+        applyPlutoEmotion(result.emotion);
+      }
       chatAbortRef.current = null;
       isSubmittingRef.current = false;
       setStreamingReply(null);
@@ -5622,6 +5666,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             <JarvisCore
               state={coreState}
               audioLevel={audioLevel}
+              emotion={plutoEmotion}
               onCoreClick={() => toggleVoice(true)}
               compact
             />
@@ -5686,6 +5731,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               <JarvisCore
                 state={coreState}
                 audioLevel={audioLevel}
+                emotion={plutoEmotion}
                 onCoreClick={() => toggleVoice(true)}
                 compact={false}
               />
