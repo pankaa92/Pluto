@@ -3031,6 +3031,14 @@ async function startServer() {
           return true;
         }
         if (/\b(?:pluto|jarvis|plooto|प्लूटो)\b/.test(clean)) return false;
+        if (
+          ctx.history.length > 0 &&
+          /^(?:yes|yeah|yep|yup|no|nope|ok|okay|okey|ach+a|haan|han|ji|sure|go\s+ahead|continue|next|thank\s*you|thanks|thx|shukriya|dhanyavaad|dhanyawad|sorry|bye|good\s*night|धन्यवाद|शुक्रिया)$/.test(
+            clean
+          )
+        ) {
+          return false;
+        }
         return /^(?:thank\s*you(?:\s+(?:so\s+much|very\s+much|all|guys|everyone|friends))?|thanks(?:\s+(?:a\s+lot|so\s+much|very\s+much|guys|everyone))?|thx|many\s+thanks|dhanyavaad|dhanyawad|shukriya|bahut\s+shukriya|you\s*'?re\s+welcome|no\s+problem|my\s+pleasure|welcome|bye(?:\s+bye)?|good\s*bye|see\s+(?:you|ya)(?:\s+soon|\s+later)?|take\s+care|good\s*night|hmm+|hm+|mm+|uh+|um+|ah+|oh+|eh+|er+|ok|okay|okey|ach+a|haan|han|ji|yes|yeah|yep|nope|no|sorry|excuse\s+me|धन्यवाद|शुक्रिया)$/.test(
           clean
         );
@@ -3047,7 +3055,7 @@ async function startServer() {
             .replace(/\s+/g, ' ')
             .trim()
         )
-        .filter((s) => s.length >= 10);
+        .filter((s) => s.length >= 24);
 
       const isRepeatedHistoryTranscript = (candidate: string) => {
         if (!ctx.hasInlineAudio || ctx.message.trim() || prevUserNorms.length === 0) return false;
@@ -3056,7 +3064,7 @@ async function startServer() {
           .replace(/[^\p{L}\p{N}\s]/gu, ' ')
           .replace(/\s+/g, ' ')
           .trim();
-        if (norm.length < 10) return false;
+        if (norm.length < 24) return false;
         return prevUserNorms.includes(norm);
       };
 

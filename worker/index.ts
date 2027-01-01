@@ -290,7 +290,7 @@ function couldBeSilentOrHeaderPrefix(raw: string): boolean {
   );
 }
 
-function isPhantomAudioHallucination(raw: string): boolean {
+function isPhantomAudioHallucination(raw: string, hasHistory = false): boolean {
   const clean = raw
     .toLowerCase()
     .replace(/[\[\]()<>]/g, ' ')
@@ -306,6 +306,15 @@ function isPhantomAudioHallucination(raw: string): boolean {
     return true;
   }
   if (/\b(?:pluto|jarvis|plooto|प्लूटो)\b/.test(clean)) return false;
+  // On Turn 2+ (active conversation), allow real short answers like yes/no/haan/ok/thanks/accha!
+  if (
+    hasHistory &&
+    /^(?:yes|yeah|yep|yup|no|nope|ok|okay|okey|ach+a|haan|han|ji|sure|go\s+ahead|continue|next|thank\s*you|thanks|thx|shukriya|dhanyavaad|dhanyawad|sorry|bye|good\s*night|धन्यवाद|शुक्रिया)$/.test(
+      clean
+    )
+  ) {
+    return false;
+  }
   return /^(?:thank\s*you(?:\s+(?:so\s+much|very\s+much|all|guys|everyone|friends))?|thanks(?:\s+(?:a\s+lot|so\s+much|very\s+much|guys|everyone))?|thx|many\s+thanks|dhanyavaad|dhanyawad|shukriya|bahut\s+shukriya|you\s*'?re\s+welcome|no\s+problem|my\s+pleasure|welcome|bye(?:\s+bye)?|good\s*bye|see\s+(?:you|ya)(?:\s+soon|\s+later)?|take\s+care|good\s*night|hmm+|hm+|mm+|uh+|um+|ah+|oh+|eh+|er+|ok|okay|okey|ach+a|haan|han|ji|yes|yeah|yep|nope|no|sorry|excuse\s+me|धन्यवाद|शुक्रिया)$/.test(
     clean
   );
@@ -751,6 +760,7 @@ ${speakerBlock}${standingBlock}${engineeringTutorBlock}
     systemInstruction,
     contents,
     bannedWords,
+    hasHistory: history.length > 0,
     recentUserNorms: history
       .filter((h) => h.role !== 'assistant' && h.content?.trim())
       .slice(-3)
@@ -762,7 +772,7 @@ ${speakerBlock}${standingBlock}${engineeringTutorBlock}
           .replace(/\s+/g, ' ')
           .trim()
       )
-      .filter((s) => s.length >= 10),
+      .filter((s) => s.length >= 24),
     tools: [{ functionDeclarations: [SAVE_MEMORY_DECL, CREATE_TASK_DECL, SET_TIMER_DECL, DISPATCH_COMPUTER_DECL] }],
   };
 }
@@ -770,6 +780,8 @@ ${speakerBlock}${standingBlock}${engineeringTutorBlock}
 function formatTextForSpeech(raw: string): string {
   return raw
     .replace(/```[\s\S]*?```/g, ' I have shared the code in the chat. ')
+    .replace(/\$\$([\s\S]*?)\$\$/g, ' $1 ')
+    .replace(/\$([^$\n]+)\$/g, ' $1 ')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1')
     .replace(/https?:\/\/\S+/g, '')
@@ -866,7 +878,15 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
           const model = ctx.modelCascade[modelIdx];
           modelUsed = model;
           const isLiteModel = model.includes('lite');
-          const openTimeoutMs = isLiteModel ? 6500 : modelIdx === 0 ? 4000 : 3800;
+          const openTimeoutMs = ctx.hasInlineAudio
+            ? isLiteModel
+              ? 9500
+              : 6000
+            : isLiteModel
+            ? 6500
+            : modelIdx === 0
+            ? 4000
+            : 3800;
           const thinkingLevel = getWorkerThinkingLevel(model, ctx.userLevel, ctx.wantsDeepNow);
           const url = `${GEMINI_BASE}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
           const makeReqBody = (withGrounding: boolean) => ({
@@ -944,13 +964,13 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
               const isRepeatedHistory =
                 ctx.hasInlineAudio &&
                 !ctx.message.trim() &&
-                heardNorm.length >= 10 &&
+                heardNorm.length >= 24 &&
                 ctx.recentUserNorms.includes(heardNorm);
               if (
                 !heard ||
                 isSilentMarkerText(heard) ||
                 /^(click|clicks|static)$/i.test(heard) ||
-                (ctx.hasInlineAudio && !ctx.message.trim() && isPhantomAudioHallucination(heard)) ||
+                (ctx.hasInlineAudio && !ctx.message.trim() && isPhantomAudioHallucination(heard, ctx.hasHistory)) ||
                 isRepeatedHistory
               ) {
                 isSilent = true;

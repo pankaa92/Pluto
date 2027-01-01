@@ -178,6 +178,8 @@ function formatTextForSpeech(raw: string): string {
     .replace(/\[SILENT\]/gi, '')
     .replace(/\[HEARD:\s*[^\]]*\]/gi, '')
     .replace(/```[\s\S]*?```/g, ' I have shared the code in the chat. ')
+    .replace(/\$\$([\s\S]*?)\$\$/g, ' $1 ')
+    .replace(/\$([^$\n]+)\$/g, ' $1 ')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1')
     .replace(/https?:\/\/\S+/g, '')
@@ -1249,23 +1251,32 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     window.addEventListener('pluto:toggle-voice', onExternalToggleVoice);
     window.addEventListener('pluto:quick-command', onExternalQuickCommand);
 
-    // Unlock persistent playback & VAD AudioContexts on the first user gesture so mobile
-    // iOS Safari & Android Chrome allow hands-free Turn 2+ TTS playback and mic metering.
+    // Keep unlocking persistent playback & VAD AudioContexts on user gestures whenever suspended
+    // (mobile iOS Safari & Android Chrome re-suspend AudioContexts after route changes or backgrounding).
+    let lastSilentUnlockAt = 0;
     const unlockAudioContexts = () => {
       try {
         if (!playAudioCtxRef.current || playAudioCtxRef.current.state === 'closed') {
-          playAudioCtxRef.current = new AudioContext({ sampleRate: 24000 });
+          try {
+            playAudioCtxRef.current = new AudioContext({ sampleRate: 24000 });
+          } catch {
+            playAudioCtxRef.current = new AudioContext();
+          }
         }
         const pCtx = playAudioCtxRef.current;
-        if (pCtx.state === 'suspended') {
+        const wasSuspended = pCtx.state === 'suspended';
+        if (wasSuspended) {
           void pCtx.resume().catch(() => {});
         }
         // Emit a 1-sample silent buffer on iOS Safari to fully activate the audio hardware route
-        const buf = pCtx.createBuffer(1, 1, pCtx.sampleRate);
-        const src = pCtx.createBufferSource();
-        src.buffer = buf;
-        src.connect(pCtx.destination);
-        src.start(0);
+        if (wasSuspended || Date.now() - lastSilentUnlockAt > 15000) {
+          lastSilentUnlockAt = Date.now();
+          const buf = pCtx.createBuffer(1, 1, pCtx.sampleRate);
+          const src = pCtx.createBufferSource();
+          src.buffer = buf;
+          src.connect(pCtx.destination);
+          src.start(0);
+        }
       } catch {
         // ignore if blocked
       }
@@ -1280,9 +1291,9 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         // ignore if blocked
       }
     };
-    window.addEventListener('pointerdown', unlockAudioContexts, { once: true, passive: true });
-    window.addEventListener('touchstart', unlockAudioContexts, { once: true, passive: true });
-    window.addEventListener('keydown', unlockAudioContexts, { once: true, passive: true });
+    window.addEventListener('pointerdown', unlockAudioContexts, { passive: true });
+    window.addEventListener('touchstart', unlockAudioContexts, { passive: true });
+    window.addEventListener('keydown', unlockAudioContexts, { passive: true });
 
     return () => {
       window.removeEventListener('pluto:toggle-voice', onExternalToggleVoice);
@@ -1315,7 +1326,11 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
 
   const getOrCreatePlayAudioCtx = async (): Promise<AudioContext> => {
     if (!playAudioCtxRef.current || playAudioCtxRef.current.state === 'closed') {
-      playAudioCtxRef.current = new AudioContext({ sampleRate: 24000 });
+      try {
+        playAudioCtxRef.current = new AudioContext({ sampleRate: 24000 });
+      } catch {
+        playAudioCtxRef.current = new AudioContext();
+      }
     }
     const ctx = playAudioCtxRef.current;
     if (ctx.state === 'suspended') {
@@ -2870,8 +2885,17 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           cancelStreamSpeechRef.current = null;
         }
         silentRetryCountRef.current = 0;
+        recordDiagnostic({
+          category: 'voice',
+          severity: 'warning',
+          code: 'TurnReturnedSilent',
+          message: `Server returned silent turn (fromVoice=${fromVoice}, hasAudio=${Boolean(audioBase64)}, replyLen=${result.reply?.length || 0}).`,
+          source: 'CommandCenter.tsx:submitCommandWithStreamingSpeech',
+        });
         setSpokenStatus(
-          settings.wakeWordEnabled
+          fromVoice && messages.length > 0
+            ? "Didn't catch that clearly — tap Talk to PLUTO or speak again."
+            : settings.wakeWordEnabled
             ? 'Ready — say "Hey PLUTO" or tap Talk to PLUTO anytime.'
             : 'Listening paused — tap Talk to PLUTO when ready.'
         );
@@ -3694,9 +3718,11 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         const requiredRms = Math.max(0.005, rmsFloor * 1.3);
         const detectedAnySignal =
           hasSpokenEnergy || peakVoiceAvg >= requiredPeak || peakRms >= requiredRms;
-        // Let any real captured audio above minimal floor reach the server, where [SILENT] +
-        // phantom-audio guards accurately filter silence/noise without dropping real Hinglish speech.
-        const rejectAsSilence = vadSuspended
+        // Let any real captured audio reach the server, especially on mobile where WebAudio VAD
+        // can occasionally read zeros after a Turn-1 TTS hardware route switch.
+        const rejectAsSilence = isMobileDevice
+          ? blob.size < 4500 && !detectedAnySignal
+          : vadSuspended
           ? blob.size < 3500
           : blob.size < 3500 || !detectedAnySignal;
         if (rejectAsSilence) {
