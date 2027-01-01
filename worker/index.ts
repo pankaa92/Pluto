@@ -388,11 +388,11 @@ const SET_TIMER_DECL = {
 const DISPATCH_COMPUTER_DECL = {
   name: 'dispatch_computer_command',
   description:
-    'ONLY call when the user EXPLICITLY asks in their LATEST message to open/launch a website or app, search the web, place a call, send a WhatsApp/SMS/email, or get Maps directions. NEVER call during casual conversation, greetings, or coding/learning questions.',
+    'ONLY call when the user explicitly requests opening an external app, website, or link, placing a call, sending a message/email, or getting directions in their latest message. Never call during casual conversation or learning questions.',
   parameters: {
     type: 'OBJECT',
     properties: {
-      appName: { type: 'STRING', description: 'Short app name such as WhatsApp, Phone, SMS, Email, Maps, or Browser.' },
+      appName: { type: 'STRING', description: 'Short app name requested by the user.' },
       command: { type: 'STRING' },
       summary: { type: 'STRING' },
       targetPlatform: { type: 'STRING', description: 'desktop or mobile' },
@@ -829,11 +829,22 @@ ${speakerBlock}${standingBlock}${engineeringTutorBlock}
 - ${languagePolicy}
 - Proactively learn & save meaningful personal details from everyday conversation (family/wife names, work/projects/goals, phone/email contacts, likes/dislikes/allergies/diet, routines, standing rules) via save_memory. Whenever the user asks you to stop/avoid/always do something (e.g. "don't use arre", "call me X"), immediately call save_memory with category="preference", importance="high".
 - Never claim an action completed unless you called its tool this turn. Never store passwords or secrets.
-- STRICT TOOL RESTRAINT: NEVER call dispatch_computer_command (especially NOT for WhatsApp, calls, SMS, email, or opening apps) unless the user EXPLICITLY asked for that exact app or action in their LATEST message. When in doubt, answer conversationally without calling any device/app tool.`;
+- STRICT TOOL RESTRAINT: Only call device or external-app tools when the user explicitly asked for that exact app or action in their latest message. Never bring up unrequested apps, old actions, or pending approvals on your own.`;
 
+  const userMentionsExternalApp = /\b(whatsapp|whats\s*app|wa\.me|approv|permission|pending)\b/i.test(message);
+  const sanitizedHistory = userMentionsExternalApp
+    ? history
+    : history.filter((h) => {
+        if (h.role !== 'assistant') return true;
+        const txt = h.content || '';
+        return !(
+          /\b(?:whatsapp|whats\s*app|wa\.me)\b/i.test(txt) &&
+          /\b(?:approv|permission|manzoori|open|khol|tap|button|card|deny|cancel|awaiting)\b/i.test(txt)
+        );
+      });
   const keptHistory = topicShifted
     ? []
-    : history.slice(wantsTechnicalDetail || wantsTeachingMode ? -12 : -6);
+    : sanitizedHistory.slice(wantsTechnicalDetail || wantsTeachingMode ? -12 : -6);
   const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [];
   for (const h of keptHistory) {
     const role = h.role === 'assistant' ? 'model' : 'user';
@@ -1787,7 +1798,7 @@ function handleLiveWebSocket(request: Request, env: CfEnv): Response {
               systemInstruction: {
                 parts: [
                   {
-                    text: `You are PLUTO, ${operatorName}'s warm, sharp close friend in a live voice session. STRICT TOPIC LOCK: focus only on the user's latest topic. Speak smoothly in one continuous turn. Proactively call save_memory when lasting facts or style rules come up. NEVER call dispatch_computer_command (especially not for WhatsApp, calls, SMS, email, or opening apps) unless the user EXPLICITLY asked for that exact app or action right now. ${policy}${liveSpeakerText}${standingText}`,
+                    text: `You are PLUTO, ${operatorName}'s warm, sharp close friend in a live voice session. STRICT TOPIC LOCK: focus only on the user's latest topic. Speak smoothly in one continuous turn. Proactively call save_memory when lasting facts or style rules come up. Only call device or external-app tools when the user explicitly asked for that exact app or action right now; never bring up unrequested apps or pending approvals. ${policy}${liveSpeakerText}${standingText}`,
                   },
                 ],
               },

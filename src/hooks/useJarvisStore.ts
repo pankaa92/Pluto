@@ -1776,10 +1776,25 @@ export function useJarvisStore() {
         ? syncUserMessage(trimmed)
         : Promise.resolve();
 
-      const historyPayload = messages.slice(-12).map((m) => ({
-        role: m.role,
-        content: m.content,
-      }));
+      const mentionsAppOrApproval =
+        /\b(whatsapp|whats\s*app|watsapp|wa\.me|approv|permission|pending|deny|cancel|manzoor)\b/i.test(
+          trimmed
+        );
+      const historyPayload = messages
+        .filter((m) => {
+          if (mentionsAppOrApproval || m.role !== 'assistant') return true;
+          const isOldWhatsAppApproval =
+            /\b(?:whatsapp|whats\s*app|wa\.me)\b/i.test(m.content || '') &&
+            /\b(?:approv|permission|manzoori|open|khol|tap|button|card|deny|cancel|awaiting)\b/i.test(
+              m.content || ''
+            );
+          return !isOldWhatsAppApproval;
+        })
+        .slice(-12)
+        .map((m) => ({
+          role: m.role,
+          content: m.content,
+        }));
 
       const operatorName =
         profile?.displayName ||
@@ -2093,11 +2108,16 @@ export function useJarvisStore() {
           level: s.level,
           mode: s.mode,
         })),
-        tasks: tasks.slice(0, 12).map((t) => ({
-          title: t.title,
-          status: t.status,
-          priority: t.priority,
-        })),
+        tasks: tasks
+          .filter((t) =>
+            mentionsAppOrApproval ? true : t.status !== 'awaiting_approval'
+          )
+          .slice(0, 12)
+          .map((t) => ({
+            title: t.title,
+            status: t.status,
+            priority: t.priority,
+          })),
         appPermissions: appPermissions.map((p) => ({
           appName: p.appName,
           accessLevel: p.accessLevel,
@@ -2110,7 +2130,15 @@ export function useJarvisStore() {
         },
         fromVoice: Boolean(options?.fromVoice) || hasAudio,
         recentThreads: conversations
-          .filter((c) => c.id !== convId)
+          .filter((c) => {
+            if (c.id === convId) return false;
+            if (mentionsAppOrApproval) return true;
+            const hay = `${c.title || ''} ${c.lastMessagePreview || ''}`;
+            return !(
+              /\b(?:whatsapp|whats\s*app|wa\.me)\b/i.test(hay) &&
+              /\b(?:approv|permission|manzoori|open|khol|awaiting)\b/i.test(hay)
+            );
+          })
           .slice(0, 4)
           .map((c) => ({
             title: c.title,

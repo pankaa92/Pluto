@@ -258,7 +258,7 @@ const jarvisFunctionDeclarations: FunctionDeclaration[] = [
   {
     name: 'dispatch_computer_command',
     description:
-      'ONLY call when the user EXPLICITLY asks in their LATEST message to open/launch an app or website, search the web, place a phone call, send a WhatsApp/SMS/email, get Maps directions, run a shortcut, or execute a device command. NEVER call during casual conversation, greetings, or coding/learning questions.',
+      'ONLY call when the user explicitly requests opening an external app, website, or link, placing a call, sending a message/email, getting directions, or running a device command in their latest message. Never call during casual conversation or learning questions.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -1216,6 +1216,8 @@ function selectToolsForTurn(
   }
   if (signals.needsComputerTool || hasInlineAudio) {
     neededNames.add('dispatch_computer_command');
+  }
+  if (signals.needsComputerTool) {
     neededNames.add('desktop_gui_action');
     neededNames.add('highlight_screen_region');
   }
@@ -1653,8 +1655,15 @@ function buildJarvisContext(body: Record<string, unknown>) {
           .join(', ')
       : '';
 
+  const asksAboutApprovalsOrTasks =
+    /\b(approv|pending|permission|allow|deny|reject|cancel|confirm|task|tasks|todo|remind|queue|waiting|manzoor|kaam|kya\s+baki)\b/i.test(
+      message
+    );
   const openTasks = tasks.filter(
-    (t) => t.status === 'pending' || t.status === 'awaiting_approval' || t.status === 'in_progress'
+    (t) =>
+      t.status === 'pending' ||
+      t.status === 'in_progress' ||
+      (asksAboutApprovalsOrTasks && t.status === 'awaiting_approval')
   );
   const includeTasks = signals.needsTaskTool || signals.wantsDailySummary || proactiveMode;
   const taskSummary =
@@ -1734,10 +1743,16 @@ function buildJarvisContext(body: Record<string, unknown>) {
     .filter(Boolean)
     .join('\n');
 
-  const awaitingApprovals = openTasks.filter((t) => t.status === 'awaiting_approval');
+  const userMentionsApprovalOrDecision =
+    /\b(approv|pending|permission|allow|deny|reject|cancel|confirm|manzoor|haan|hanji|nahi|mat\s+kar|go\s+ahead)\b/i.test(
+      message
+    );
+  const awaitingApprovals = userMentionsApprovalOrDecision
+    ? tasks.filter((t) => t.status === 'awaiting_approval')
+    : [];
   const approvalRule =
     awaitingApprovals.length > 0
-      ? `PENDING APPROVALS (${awaitingApprovals.map((t) => `"${t.title}"`).join(', ')}): If the user says approve/yes/allow/go ahead/haan kar do or deny/no/cancel/mat karo, call approve_pending_command right away.`
+      ? `PENDING APPROVALS (${awaitingApprovals.map((t) => `"${t.title}"`).join(', ')}): If the user clearly approved or denied one of these, call approve_pending_command right away.`
       : '';
 
   const standingRules = extractStandingUserRules(memories, memoryEnabled);
@@ -1783,13 +1798,24 @@ RULES:
       ? `CONNECTED LOCAL LAPTOP AGENT IS ONLINE (${desktopAgentOs || 'desktop'}). Only when the user EXPLICITLY asks to open a website/app or run a laptop command in their latest message, call dispatch_computer_command. For mouse/keyboard control (click, move, type, hotkey, scroll), call desktop_gui_action — it ALWAYS pauses for explicit user approval (and supports global Esc×2 kill switch & mouse-movement takeover). To point out a button or region visually without clicking, call highlight_screen_region (safe click-through overlay). For mobile actions, pass targetPlatform="mobile".`
       : `ONLY when the user EXPLICITLY asks in their LATEST message to open/launch an app or website, search the web, call someone, send a message/email, get directions, or run a shortcut, call dispatch_computer_command (with targetPlatform="mobile" for mobile 1-tap links; include known phone/email from Personal Memory). Never claim a call/message/tab already started in the background; tell the user the 1-tap launch button is ready right below. For desktop mouse/keyboard control, call desktop_gui_action (always asks user approval first), or highlight_screen_region to visually point out an area. Only sensitive/terminal/system/non-auto actions require user approval.`
   }
-${approvalRule ? `- ${approvalRule}\n` : ''}- STRICT TOOL RESTRAINT: NEVER call dispatch_computer_command (especially NOT for WhatsApp, calls, SMS, email, or opening apps) unless the user EXPLICITLY asked for that exact app or action in their LATEST message. When in doubt, answer conversationally without calling any device/app tool.
+${approvalRule ? `- ${approvalRule}\n` : ''}- STRICT TOOL RESTRAINT: Only call device or external-app tools when the user explicitly asked for that exact app or action in their latest message. Never bring up unrequested apps, old actions, or pending approvals on your own.
 
 CONTEXT:
 ${contextLines}`;
 
+  const userMentionsExternalApp = /\b(whatsapp|whats\s*app|wa\.me|approv|permission|pending)\b/i.test(message);
+  const sanitizedHistory = userMentionsExternalApp
+    ? history
+    : history.filter((h) => {
+        if (h.role !== 'assistant') return true;
+        const txt = h.content || '';
+        const isOldAppApprovalEcho =
+          /\b(?:whatsapp|whats\s*app|wa\.me)\b/i.test(txt) &&
+          /\b(?:approv|permission|manzoori|open|khol|tap|button|card|deny|cancel|awaiting)\b/i.test(txt);
+        return !isOldAppApprovalEcho;
+      });
   const tightHistory = contextCompaction && (pressureRatio >= 0.7 || isVoiceTurn || !signals.wantsTechnicalDetail);
-  const compacted = compactHistoryForModel(history, contextCompaction, tightHistory, topicShifted);
+  const compacted = compactHistoryForModel(sanitizedHistory, contextCompaction, tightHistory, topicShifted);
   const contents: Content[] = compacted.contents;
 
   const currentParts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
@@ -2740,7 +2766,7 @@ async function startServer() {
             needsApprovalPrompt
               ? 'CRITICAL: A computer command has status awaiting_approval. Clearly tell the user what needs approval and ask them to say "Approve" (or "Haan approve kar do") or "Deny" (or "Cancel") right now.'
               : hasBrowserLinkReady
-              ? 'CRITICAL: Status is link_ready_in_chat (web/mobile PWA mode). Web browsers and installed PWAs require a single tap to open external apps, calls, WhatsApp, SMS, Maps, or tabs, so NEVER claim it already opened automatically on its own. Tell the user the 1-tap action card is ready right below!'
+              ? 'CRITICAL: Status is link_ready_in_chat (web/mobile PWA mode). Web browsers and installed PWAs require a single tap to open external apps, calls, messages, maps, or tabs, so NEVER claim it already opened automatically on its own. Tell the user the 1-tap action card is ready right below!'
               : 'If status is executed_automatically, confirm it was dispatched right away without asking for approval.'
           } Never claim an action succeeded unless it actually did, and never confirm storing sensitive secrets. ${ctx.languagePolicy}`,
           thinkingConfig: {
@@ -3597,7 +3623,7 @@ async function startServer() {
             : executedOnLaptop
             ? 'CRITICAL: Status is executed_on_laptop_agent! The paired Local Laptop Agent just received and executed this action directly on the user laptop (opening the real browser tab/search or app). Confirm concisely that you opened it on their laptop!'
             : hasBrowserLinkReady
-            ? 'CRITICAL: Status is link_ready_in_chat (web/mobile PWA mode). Web browsers and installed PWAs require a single user tap to open calls, WhatsApp, SMS, Maps, apps, or browser tabs, so NEVER claim it already opened automatically. Tell the user no approval was needed and the 1-tap action card is ready right below!'
+            ? 'CRITICAL: Status is link_ready_in_chat (web/mobile PWA mode). Web browsers and installed PWAs require a single user tap to open calls, messages, maps, external apps, or browser tabs, so NEVER claim it already opened automatically. Tell the user no approval was needed and the 1-tap action card is ready right below!'
             : 'If status is executed_automatically, confirm it was dispatched right away without asking for approval.'
         } Never claim an action succeeded unless it actually did, and never confirm storing sensitive secrets. ${ctx.languagePolicy}`;
 
@@ -4476,7 +4502,7 @@ Return JSON with this exact schema:
 - Proactively call save_memory whenever lasting personal facts (family, work, contacts, allergies, routines, goals) or style/wording preferences ("never use X", "always keep short") are shared.
 - ${languagePolicy}${liveSpeakerLine}${liveStandingBlock}
 - ${withScreen ? 'You are receiving live frames of the user’s shared screen. Inspect what is currently visible on their screen when answering, guide them clearly step by step, and never pretend to physically click buttons or open local apps on their computer.' : 'If the user shares a screen frame, inspect it directly and help clearly.'}
-- You can use tools (tasks, smart home, scenes, timers, memories) naturally when asked. NEVER call dispatch_computer_command (especially not for WhatsApp, calls, SMS, email, or opening apps) unless the speaker EXPLICITLY asked for that exact app or action right now.
+- You can use tools (tasks, smart home, scenes, timers, memories) naturally when asked. Only call device or external-app tools when the speaker explicitly asked for that exact app or action right now; never bring up unrequested apps or pending approvals.
 - Current Time: ${new Date().toLocaleString()}
 ${memSummary ? `- Key Memories: ${memSummary}\n` : ''}${openTasks ? `- Open Tasks: ${openTasks}\n` : ''}${smartSummary ? `- Smart Home: ${smartSummary}` : ''}`;
 
