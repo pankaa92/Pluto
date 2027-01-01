@@ -1630,16 +1630,10 @@ function buildJarvisContext(body: Record<string, unknown>) {
   let model: 'gemini-4-hydrogen' | 'gemini-3.5-flash' | 'gemini-3.5-flash-lite';
   if (configuredModel === 'gemini-3.5-flash-lite' && !imageBase64 && !useUrlContext) {
     model = 'gemini-3.5-flash-lite';
+  } else if (isVoiceTurn && !imageBase64 && !useUrlContext && userLevelHint !== 'HIGH') {
+    model = 'gemini-3.5-flash-lite';
   } else if (configuredModel === 'gemini-4-hydrogen' && !quotaSaverEnabled) {
-    model =
-      isVoiceTurn &&
-      !signals.wantsDeepReasoning &&
-      !signals.wantsTechnicalDetail &&
-      !signals.wantsTeachingMode &&
-      !imageBase64 &&
-      !useUrlContext
-        ? 'gemini-3.5-flash-lite'
-        : 'gemini-4-hydrogen';
+    model = 'gemini-4-hydrogen';
   } else {
     model = needsFullHydrogen
       ? 'gemini-4-hydrogen'

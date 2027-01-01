@@ -46,28 +46,58 @@ const MODEL_CASCADE = [
   'gemini-3.1-flash-lite',
   'gemini-3.5-flash',
 ];
+const workerModelCooldownUntil = new Map<string, number>();
+
+function markWorkerModelCooldown(model: string, status: number): void {
+  if (status === 429) {
+    workerModelCooldownUntil.set(model, Date.now() + 90_000);
+  } else if (status === 408 || status === 500 || status === 502 || status === 503 || status === 504) {
+    workerModelCooldownUntil.set(model, Date.now() + 120_000);
+  } else if (status === 404) {
+    workerModelCooldownUntil.set(model, Date.now() + 600_000);
+  }
+}
+
+function isWorkerModelCoolingDown(model: string): boolean {
+  const until = workerModelCooldownUntil.get(model);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    workerModelCooldownUntil.delete(model);
+    return false;
+  }
+  return true;
+}
+
 function getWorkerModelCascade(
   primary: 'gemini-4-hydrogen' | 'gemini-3.5-flash' | 'gemini-3.5-flash-lite'
 ): string[] {
-  if (primary === 'gemini-4-hydrogen') {
-    return [
-      'gemini-4-hydrogen',
-      'gemini-3.5-flash',
-      'gemini-3.6-flash',
-      'gemini-3.5-flash-lite',
-      'gemini-3.1-flash-lite',
-    ];
-  }
-  if (primary === 'gemini-3.5-flash') {
-    return [
-      'gemini-3.5-flash',
-      'gemini-3.6-flash',
-      'gemini-3.5-flash-lite',
-      'gemini-3.1-flash-lite',
-      'gemini-4-hydrogen',
-    ];
-  }
-  return MODEL_CASCADE;
+  const ordered =
+    primary === 'gemini-4-hydrogen'
+      ? [
+          'gemini-4-hydrogen',
+          'gemini-3.5-flash',
+          'gemini-3.5-flash-lite',
+          'gemini-3.1-flash-lite',
+          'gemini-3.6-flash',
+        ]
+      : primary === 'gemini-3.5-flash'
+      ? [
+          'gemini-3.5-flash',
+          'gemini-3.5-flash-lite',
+          'gemini-3.1-flash-lite',
+          'gemini-3.6-flash',
+          'gemini-4-hydrogen',
+        ]
+      : [
+          'gemini-3.5-flash-lite',
+          'gemini-3.1-flash-lite',
+          'gemini-3.5-flash',
+          'gemini-3.6-flash',
+          'gemini-4-hydrogen',
+        ];
+  const healthy = ordered.filter((m) => !isWorkerModelCoolingDown(m));
+  const cooling = ordered.filter((m) => isWorkerModelCoolingDown(m));
+  return [...healthy, ...cooling];
 }
 function getWorkerThinkingLevel(
   model: string,
@@ -418,10 +448,10 @@ function buildPromptContext(body: Record<string, unknown>) {
   const primaryModel: 'gemini-4-hydrogen' | 'gemini-3.5-flash' | 'gemini-3.5-flash-lite' =
     configuredModel === 'gemini-3.5-flash-lite' && !imageBase64
       ? 'gemini-3.5-flash-lite'
+      : fromVoice && !imageBase64 && userLevel !== 'HIGH'
+      ? 'gemini-3.5-flash-lite'
       : configuredModel === 'gemini-4-hydrogen'
-      ? fromVoice && !wantsDeepReasoning && !wantsTechnicalDetail && !wantsTeachingMode && !imageBase64
-        ? 'gemini-3.5-flash-lite'
-        : 'gemini-4-hydrogen'
+      ? 'gemini-4-hydrogen'
       : userLevel === 'HIGH' ||
         (Boolean(imageBase64) && wantsTechnicalDetail) ||
         (wantsDeepReasoning && wantsTechnicalDetail) ||
@@ -781,8 +811,40 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
     async start(controller) {
+      let streamClosed = false;
+      const safeEnqueue = (chunk: string) => {
+        if (streamClosed) return;
+        try {
+          controller.enqueue(encoder.encode(chunk));
+        } catch {
+          streamClosed = true;
+        }
+      };
       const send = (payload: unknown) => {
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+        safeEnqueue(`data: ${JSON.stringify(payload)}\n\n`);
+      };
+      // Send immediate SSE comment + periodic keep-alive so Cloudflare/mobile never stall during model failover
+      safeEnqueue(': connected\n\n');
+      const heartbeatTimer = setInterval(() => {
+        safeEnqueue(': ping\n\n');
+      }, 3500);
+
+      const withTimeout = async <T>(promise: Promise<T>, ms: number, label: string): Promise<T> => {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          return await Promise.race([
+            promise,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                const err = new Error(`${label} timed out after ${Math.round(ms / 1000)}s`);
+                (err as Error & { status?: number }).status = 504;
+                reject(err);
+              }, ms);
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
       };
 
       try {
@@ -797,9 +859,14 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
         const actions: Array<{ tool: string; args: Record<string, unknown> }> = [];
         const sources: Array<{ title: string; uri: string }> = [];
         const seenSourceUris = new Set<string>();
+        let groundingStripped = !ctx.useGrounding;
 
-        for (const model of ctx.modelCascade) {
+        for (let modelIdx = 0; modelIdx < ctx.modelCascade.length; modelIdx++) {
+          if (Date.now() - startedAt > 20000 && modelIdx > 0) break;
+          const model = ctx.modelCascade[modelIdx];
           modelUsed = model;
+          const isLiteModel = model.includes('lite');
+          const openTimeoutMs = isLiteModel ? 6500 : modelIdx === 0 ? 4000 : 3800;
           const thinkingLevel = getWorkerThinkingLevel(model, ctx.userLevel, ctx.wantsDeepNow);
           const url = `${GEMINI_BASE}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
           const makeReqBody = (withGrounding: boolean) => ({
@@ -809,82 +876,106 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
             tools: withGrounding ? [{ googleSearch: {} }, ...ctx.tools] : ctx.tools,
             ...(withGrounding ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
           });
-          let upstream = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(makeReqBody(ctx.useGrounding)),
-          });
-          if (!upstream.ok && ctx.useGrounding && upstream.status === 400) {
-            upstream = await fetch(url, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(makeReqBody(false)),
-            });
-          }
-          if (!upstream.ok || !upstream.body) {
-            if (
-              upstream.status === 400 ||
-              upstream.status === 404 ||
-              upstream.status === 408 ||
-              upstream.status === 429 ||
-              upstream.status === 500 ||
-              upstream.status === 502 ||
-              upstream.status === 503 ||
-              upstream.status === 504
-            ) {
-              continue;
+
+          const attemptCtrl = new AbortController();
+          const abortTimer = setTimeout(() => attemptCtrl.abort(), openTimeoutMs + 12000);
+          let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+          let seenAnySseChunk = false;
+
+          try {
+            let upstream = await withTimeout(
+              fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: attemptCtrl.signal,
+                body: JSON.stringify(makeReqBody(!groundingStripped)),
+              }),
+              openTimeoutMs,
+              `${model} open`
+            );
+            if (!upstream.ok && !groundingStripped && upstream.status === 400) {
+              groundingStripped = true;
+              upstream = await withTimeout(
+                fetch(url, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  signal: attemptCtrl.signal,
+                  body: JSON.stringify(makeReqBody(false)),
+                }),
+                openTimeoutMs,
+                `${model} open`
+              );
             }
-            const errText = await upstream.text().catch(() => 'Gemini API error');
-            throw new Error(errText);
-          }
-
-          const reader = upstream.body.getReader();
-          const decoder = new TextDecoder();
-          let buf = '';
-
-          const emitDelta = (text: string) => {
-            if (!text) return;
-            if (ttftMs === null) ttftMs = Date.now() - startedAt;
-            fullText += text;
-            send({ delta: text });
-          };
-
-          const handleHeardCandidate = (heard: string, rest: string) => {
-            const heardNorm = heard
-              .toLowerCase()
-              .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-              .replace(/\s+/g, ' ')
-              .trim();
-            const isRepeatedHistory =
-              ctx.hasInlineAudio &&
-              !ctx.message.trim() &&
-              heardNorm.length >= 10 &&
-              ctx.recentUserNorms.includes(heardNorm);
-            if (
-              !heard ||
-              isSilentMarkerText(heard) ||
-              /^(click|clicks|static)$/i.test(heard) ||
-              (ctx.hasInlineAudio && !ctx.message.trim() && isPhantomAudioHallucination(heard)) ||
-              isRepeatedHistory
-            ) {
-              isSilent = true;
-            } else if (isStopVoiceIntent(heard)) {
-              isSilent = true;
-              stopRequested = true;
-              heardTranscript = heard;
-            } else {
-              heardTranscript = heard;
-              send({ transcript: heard });
-              if (rest && !isSilentMarkerText(rest)) {
-                emitDelta(rest);
+            if (!upstream.ok || !upstream.body) {
+              markWorkerModelCooldown(model, upstream.status);
+              if (
+                upstream.status === 400 ||
+                upstream.status === 404 ||
+                upstream.status === 408 ||
+                upstream.status === 429 ||
+                upstream.status === 500 ||
+                upstream.status === 502 ||
+                upstream.status === 503 ||
+                upstream.status === 504
+              ) {
+                continue;
               }
+              const errText = await upstream.text().catch(() => 'Gemini API error');
+              throw new Error(errText);
             }
-          };
 
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buf += decoder.decode(value, { stream: true });
+            reader = upstream.body.getReader();
+            const decoder = new TextDecoder();
+            let buf = '';
+
+            const emitDelta = (text: string) => {
+              if (!text) return;
+              if (ttftMs === null) ttftMs = Date.now() - startedAt;
+              fullText += text;
+              send({ delta: text });
+            };
+
+            const handleHeardCandidate = (heard: string, rest: string) => {
+              const heardNorm = heard
+                .toLowerCase()
+                .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+                .replace(/\s+/g, ' ')
+                .trim();
+              const isRepeatedHistory =
+                ctx.hasInlineAudio &&
+                !ctx.message.trim() &&
+                heardNorm.length >= 10 &&
+                ctx.recentUserNorms.includes(heardNorm);
+              if (
+                !heard ||
+                isSilentMarkerText(heard) ||
+                /^(click|clicks|static)$/i.test(heard) ||
+                (ctx.hasInlineAudio && !ctx.message.trim() && isPhantomAudioHallucination(heard)) ||
+                isRepeatedHistory
+              ) {
+                isSilent = true;
+              } else if (isStopVoiceIntent(heard)) {
+                isSilent = true;
+                stopRequested = true;
+                heardTranscript = heard;
+              } else {
+                heardTranscript = heard;
+                send({ transcript: heard });
+                if (rest && !isSilentMarkerText(rest)) {
+                  emitDelta(rest);
+                }
+              }
+            };
+
+            while (true) {
+              const { done, value } = await withTimeout(
+                reader.read(),
+                seenAnySseChunk ? 14000 : openTimeoutMs,
+                `${model} chunk`
+              );
+              if (done) break;
+              seenAnySseChunk = true;
+              buf += decoder.decode(value, { stream: true });
             const lines = buf.split('\n');
             buf = lines.pop() || '';
             for (const line of lines) {
@@ -995,6 +1086,27 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
           if (isSilent || stopRequested || fullText.trim() || actions.length > 0) {
             break;
           }
+          } catch (modelErr) {
+            attemptCtrl.abort();
+            const status =
+              modelErr && typeof modelErr === 'object' && 'status' in modelErr
+                ? Number((modelErr as { status?: number }).status || 504)
+                : 504;
+            markWorkerModelCooldown(model, status);
+            if (fullText.trim() || actions.length > 0) {
+              throw modelErr;
+            }
+            if (!groundingStripped && status === 504) {
+              groundingStripped = true;
+            }
+            // Fall through to the next faster/healthy model immediately
+            continue;
+          } finally {
+            clearTimeout(abortTimer);
+            if (reader) {
+              void reader.cancel().catch(() => {});
+            }
+          }
         }
 
         if (stopRequested) {
@@ -1020,7 +1132,13 @@ async function handleChatStream(request: Request, env: CfEnv): Promise<Response>
       } catch (err) {
         send({ error: err instanceof Error ? err.message : 'Streaming failed.', status: 500 });
       } finally {
-        controller.close();
+        clearInterval(heartbeatTimer);
+        streamClosed = true;
+        try {
+          controller.close();
+        } catch {
+          // ignore if already closed
+        }
       }
     },
   });
@@ -1044,6 +1162,7 @@ async function handleChat(request: Request, env: CfEnv): Promise<Response> {
   const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
   const ctx = buildPromptContext(body);
 
+  let groundingStripped = !ctx.useGrounding;
   for (const model of ctx.modelCascade) {
     const thinkingLevel = getWorkerThinkingLevel(model, ctx.userLevel, ctx.wantsDeepNow);
     const url = `${GEMINI_BASE}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
@@ -1054,20 +1173,34 @@ async function handleChat(request: Request, env: CfEnv): Promise<Response> {
       tools: withGrounding ? [{ googleSearch: {} }, ...ctx.tools] : ctx.tools,
       ...(withGrounding ? { toolConfig: { includeServerSideToolInvocations: true } } : {}),
     });
-    let upstream = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(makeReqBody(ctx.useGrounding)),
-    });
-    if (!upstream.ok && ctx.useGrounding && upstream.status === 400) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), model.includes('lite') ? 8000 : 5500);
+    let upstream: Response;
+    try {
       upstream = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(makeReqBody(false)),
+        signal: ctrl.signal,
+        body: JSON.stringify(makeReqBody(!groundingStripped)),
       });
+      if (!upstream.ok && !groundingStripped && upstream.status === 400) {
+        groundingStripped = true;
+        upstream = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
+          body: JSON.stringify(makeReqBody(false)),
+        });
+      }
+    } catch {
+      markWorkerModelCooldown(model, 504);
+      continue;
+    } finally {
+      clearTimeout(timer);
     }
     if (!upstream.ok) {
-      if (upstream.status === 400 || upstream.status === 429 || upstream.status === 503 || upstream.status === 404) continue;
+      markWorkerModelCooldown(model, upstream.status);
+      if (upstream.status === 400 || upstream.status === 429 || upstream.status === 503 || upstream.status === 504 || upstream.status === 404) continue;
       return jsonResponse({ error: await upstream.text().catch(() => 'Gemini API error') }, upstream.status);
     }
     const data = (await upstream.json()) as {

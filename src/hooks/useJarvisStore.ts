@@ -2081,6 +2081,7 @@ export function useJarvisStore() {
       });
 
       const MAX_STREAM_ATTEMPTS = 2;
+      let forceFastModelOnRetry = false;
       try {
         for (let attempt = 0; attempt < MAX_STREAM_ATTEMPTS; attempt++) {
           if (options?.signal?.aborted) {
@@ -2092,11 +2093,18 @@ export function useJarvisStore() {
           const attemptTimer = setTimeout(() => {
             attemptTimedOut = true;
             attemptCtrl.abort();
-          }, 28000);
+          }, 36000);
           const onExternalAbort = () => attemptCtrl.abort();
           if (options?.signal) {
             options.signal.addEventListener('abort', onExternalAbort, { once: true });
           }
+
+          const effectiveBodyJson = forceFastModelOnRetry
+            ? JSON.stringify({
+                ...JSON.parse(requestBodyJson),
+                settings: { ...settings, onlineModel: 'gemini-3.5-flash-lite' },
+              })
+            : requestBodyJson;
 
           let resp: Response;
           try {
@@ -2104,7 +2112,7 @@ export function useJarvisStore() {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               signal: attemptCtrl.signal,
-              body: requestBodyJson,
+              body: effectiveBodyJson,
             });
           } catch (fetchErr) {
             clearTimeout(attemptTimer);
@@ -2155,8 +2163,8 @@ export function useJarvisStore() {
                 new Promise<never>((_, reject) => {
                   readTimer = setTimeout(() => {
                     streamStalled = true;
-                    reject(new Error('Stream chunk timeout'));
-                  }, 14000);
+                    reject(new Error('PLUTO took too long to respond on this connection. Please try again.'));
+                  }, 20000);
                 }),
               ]);
             } finally {
@@ -2269,6 +2277,7 @@ export function useJarvisStore() {
             }
           } catch (readErr) {
             if (streamStalled && !streamed && attempt < MAX_STREAM_ATTEMPTS - 1 && !options?.signal?.aborted) {
+              forceFastModelOnRetry = true;
               retryAttempt = true;
             } else if (streamStalled && streamed) {
               finalReply = streamed;
